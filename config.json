@@ -1,0 +1,9 @@
+{
+  "planner": "rules",
+  "ollama_url": "http://localhost:11434",
+  "ollama_model": "qwen2.5:7b-instruct",
+  "gemini_model": "gemini-2.5-flash",
+  "whisper_model": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+  "confirm_yellow": true,
+  "confirm_red_manual": true
+}
