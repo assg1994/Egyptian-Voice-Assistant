@@ -1,4 +1,4 @@
-"""Executors: Playwright (browser, works VM+LOQ) and desktop stub (LOQ pyautogui/UIA).
+"""Executors: Playwright (browser) and desktop stub (Windows pyautogui/UIA).
 التنفيذ: متصفح حقيقي، وسطح مكتب للاب."""
 import time
 from .core import Action, confirm, log, KILL
@@ -34,7 +34,7 @@ class BrowserExecutor:
         self.browser.close(); self._pw.stop()
 
 class DesktopExecutor:
-    """LOQ/Windows: pyautogui + pywinauto UIA. Import-guarded; dry-run elsewhere."""
+    """Windows desktop: pyautogui + pywinauto UIA. Import-guarded; dry-run elsewhere."""
     def __init__(self, dry_run: bool = True):
         self.dry_run = dry_run
         self.gui = None
@@ -44,9 +44,9 @@ class DesktopExecutor:
     def run(self, action: Action) -> dict:
         if self.dry_run or self.gui is None:
             r = {"kind": action.kind, "target": action.target, "ok": True,
-                 "detail": "dry-run (desktop needs LOQ)", "seconds": 0}
+                 "detail": "dry-run (desktop control not enabled)", "seconds": 0}
             log(r); return r
-        # Real desktop actions implemented for LOQ; Arabic via clipboard paste.
+        # Real desktop actions for Windows; Arabic via clipboard paste.
         import pyperclip
         if action.kind == "type":
             pyperclip.copy(action.value); self.gui.hotkey("ctrl", "v")

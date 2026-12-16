@@ -111,13 +111,36 @@ def save_recipe(name: str, plan: Plan):
     p.write_text(json.dumps(asdict(plan), ensure_ascii=False, indent=2), encoding="utf-8")
     return p
 
+def _resolve_recipe_target(target: str) -> str:
+    """Resolve a recipe's local file target relative to the project root.
+
+    Recipes store portable relative paths (e.g. "examples/demo.html" or
+    "file:examples/demo.html"); the absolute file:// URI is built here, at
+    runtime, on the machine actually running the recipe. Web URLs and
+    already-absolute file:// URIs pass through unchanged.
+    """
+    if not target or re.match(r"^(https?|data|about):", target, re.I):
+        return target
+    rel = target[5:] if target.lower().startswith("file:") else target
+    if rel.startswith("//"):  # absolute file:// URI, leave as-is
+        return target
+    if Path(rel).is_absolute():
+        return target
+    return (ROOT / rel).resolve().as_uri()
+
 def load_recipe(name: str) -> Plan:
     d = json.loads((RECIPES / (name + ".json")).read_text(encoding="utf-8"))
-    return Plan(d["command"], [Action(**a) for a in d["actions"]], "recipe")
+    actions = []
+    for a in d["actions"]:
+        a = dict(a)
+        if a.get("kind") in ("open_url", "search"):
+            a["target"] = _resolve_recipe_target(a.get("target", ""))
+        actions.append(Action(**a))
+    return Plan(d["command"], actions, "recipe")
 
 # --- Adapted ideas (2026-12-15) inspired by Freefall (MIT, macOS-only) ---
 # Idea adapted, no code copied: modes, fast decision lane, change-gated frames,
-# vendor:model config. Our version: Windows/LOQ + Egyptian Arabic + confirm gate.
+# vendor:model config. Our version: Windows desktop + Egyptian Arabic + confirm gate.
 MODES = ("guide", "dry-run", "live")
 
 def decide_fast(action: Action) -> dict:

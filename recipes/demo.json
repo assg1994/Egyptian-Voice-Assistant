@@ -3,7 +3,7 @@
   "actions": [
     {
       "kind": "open_url",
-      "target": "file:///home/hatch/workspace/voice-assistant/examples/demo.html",
+      "target": "examples/demo.html",
       "value": "demo",
       "risk": "yellow"
     },

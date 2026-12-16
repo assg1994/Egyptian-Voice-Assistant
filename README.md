@@ -81,7 +81,7 @@ Voice (faster-whisper, Egyptian prompt)
 ### 📌 Honest status
 
 - ✅ Working MVP, tested 2026-12-15 — see the [test report](docs/test-report-2026-12-15.md)
-- ⚠️ A supervised assistant, not a speed demon: browser actions run in ~0.1–0.2s once planned; voice/planning is the bottleneck (CPU transcription ~40s/clip on a small VM, far faster on a GPU laptop)
+- ⚠️ A supervised assistant, not a speed demon: browser actions run in ~0.1–0.2s once planned; voice/planning is the bottleneck (CPU transcription ~40s/clip on a modest CPU, far faster on a GPU laptop)
 - 🔜 Next: Windows desktop control, live microphone, vision model
 
 ### 📄 License

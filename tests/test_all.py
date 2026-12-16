@@ -23,6 +23,16 @@ def test_safety():
 def test_recipe():
     save_recipe("test-open-google", plan_rules("افتح جوجل"))
     assert load_recipe("test-open-google").actions[0].kind == "open_url"
+    # Bundled demo recipe stores a portable relative path, resolved at runtime
+    import json, pathlib
+    stored = json.loads(pathlib.Path("recipes/demo.json").read_text(encoding="utf-8"))
+    assert stored["actions"][0]["target"] == "examples/demo.html", stored
+    demo = load_recipe("demo")
+    assert demo.actions[0].target.startswith("file://"), demo.actions[0].target
+    assert demo.actions[0].target.endswith("/examples/demo.html"), demo.actions[0].target
+    from urllib.request import url2pathname
+    from urllib.parse import urlparse
+    assert pathlib.Path(url2pathname(urlparse(demo.actions[0].target).path)).exists()
     print("recipe OK")
 
 def test_browser_real():
