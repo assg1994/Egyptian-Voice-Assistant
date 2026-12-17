@@ -60,6 +60,36 @@ def test_wake_confusion_query_has_no_wake_words():
     assert "مساعد" not in a.value and "مساعد" not in a.target
 
 
+def test_open_site_search_query_is_only_the_query():
+    # Ahmed bug 2026-12-17: «افتح جوجل دور علي سعر الدولار» searched for
+    # the whole command. Query must be «سعر الدولار» only.
+    from urllib.parse import parse_qs, urlparse
+
+    cases = [
+        ("افتح جوجل دور علي سعر الدولار", "سعر الدولار", "google.com/search"),
+        ("يا مساعد افتح جوجل دور على سعر الدولار", "سعر الدولار",
+         "google.com/search"),
+        ("افتحي جوجل ابحث عن سعر الدهب", "سعر الدهب", "google.com/search"),
+        ("ابحث في جوجل عن سعر الدهب", "سعر الدهب", "google.com/search"),
+        ("ابحث عن سعر الدولار في جوجل", "سعر الدولار", "google.com/search"),
+        ("ممكن تفتح جوجل وتدور على اخبار مصر", "اخبار مصر",
+         "google.com/search"),
+        ("افتح يوتيوب دور على اغنية فستانك الابيض", "اغنية فستانك الابيض",
+         "youtube.com/results"),
+        ("دور في يوتيوب على درس بايثون", "درس بايثون", "youtube.com/results"),
+    ]
+    for command, query, host_path in cases:
+        a = _only(command)
+        assert a.kind == "search" and a.risk == "yellow", (command, a)
+        assert a.value == query, (command, a)
+        assert host_path in a.target, (command, a)
+        params = parse_qs(urlparse(a.target).query)
+        sent = (params.get("q") or params.get("search_query"))[0]
+        assert sent == query, (command, sent)
+        for prefix in ("افتح", "جوجل", "يوتيوب", "دور", "ابحث", "مساعد"):
+            assert prefix not in sent, (command, sent)
+
+
 def test_non_search_intents_unchanged():
     assert _only("افتح جوجل").kind == "open_url"
     assert _only("افتح يوتيوب").target == "https://www.youtube.com"
@@ -111,6 +141,7 @@ def test_cli_wake_confusion_ascii_and_show_arabic():
 
 if __name__ == "__main__":
     test_explicit_search_verbs()
+    test_open_site_search_query_is_only_the_query()
     test_question_and_price_intents_without_search_verb()
     test_wake_plus_question_plans_search()
     test_wake_confusion_query_has_no_wake_words()

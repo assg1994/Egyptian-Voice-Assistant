@@ -207,11 +207,85 @@ SITES = {"جوجل": "https://www.google.com", "يوتيوب": "https://www.yout
          "جيتهاب": "https://github.com", "github": "https://github.com",
          "google": "https://www.google.com", "youtube": "https://www.youtube.com"}
 
-def _search_action(query: str, risk: str) -> Action:
-    q = " ".join(query.strip(" .؟?،,").split())
+# Site-search extraction (Ahmed bug 2026-12-17): «افتح جوجل دور علي سعر
+# الدولار» searched for the WHOLE command.  The query must be only
+# «سعر الدولار»: strip wake + open/site/search-verb prefixes, and route
+# «افتح يوتيوب دور على X» to YouTube search, not Google.
+_SITE_ALIASES = {
+    "جوجل": "google", "google": "google",
+    "يوتيوب": "youtube", "youtube": "youtube",
+    "لينكدإن": "linkedin", "لينكد ان": "linkedin", "linkedin": "linkedin",
+    "جيتهاب": "github", "جيت هاب": "github", "github": "github",
+}
+_SITE_SEARCH_URL = {
+    "google": "https://www.google.com/search?q=",
+    "youtube": "https://www.youtube.com/results?search_query=",
+    "linkedin": "https://www.linkedin.com/search/results/all/?keywords=",
+    "github": "https://github.com/search?q=",
+}
+_SITE_RE = (r"(جوجل|google|يوتيوب|youtube|لينكد\s*ان|لينكدإن|linkedin|"
+            r"جيت\s*هاب|جيتهاب|github)")
+_OPEN_RE = r"(?:افتحلي|افتحي|افتح|تفتح|خشلي|خش|ادخل|روحلي|روح|open|go\s+to)"
+_SEARCHV_RE = (r"(?:دورلي|دور|تدور|ابحثلي|ابحث|تبحث|شوفلي|هاتلي|اعرفلي|"
+               r"search|find|look\s+up)")
+_PREP_RE = r"(?:عن|على|علي|في|لـ|ل|for|on)"
+# «افتح جوجل دور على X» / «افتح يوتيوب X» / «افتح جوجل و دور على X»
+_OPEN_SITE_SEARCH = re.compile(
+    r"^" + _OPEN_RE + r"\s+(?:على\s+|علي\s+)?" + _SITE_RE +
+    r"(?:\s+(?:و|ثم))?\s+(?:و)?(?:" + _SEARCHV_RE +
+    r"(?:\s+" + _PREP_RE + r")?\s+)?(.+)$", re.I)
+# «ابحث في جوجل عن X» / «دور في يوتيوب على X»
+_SEARCH_IN_SITE = re.compile(
+    r"^" + _SEARCHV_RE + r"\s+في\s+" + _SITE_RE +
+    r"(?:\s+" + _PREP_RE + r")?\s+(.+)$", re.I)
+# «في جوجل دور على X» / «جوجل دور على X»
+_SITE_FIRST_SEARCH = re.compile(
+    r"^(?:في\s+)?" + _SITE_RE + r"\s+(?:و)?" + _SEARCHV_RE +
+    r"(?:\s+" + _PREP_RE + r")?\s+(.+)$", re.I)
+# Trailing site: «ابحث عن سعر الدولار في جوجل»
+_TRAILING_SITE = re.compile(r"\s+في\s+" + _SITE_RE + r"\s*$", re.I)
+_WAKE_PREFIX = re.compile(
+    r"^(?:يا+|لا|لاه|ياه|ي)\s*مساعد[هة]?\s*[،,]?\s*|"
+    r"^(?:ممكن|لو سمحت|من فضلك|please)\s+", re.I)
+_FILLER_ONLY = {"بس", "دلوقتي", "الان", "الآن", "now", "please"}
+
+
+def _clean_query(query: str) -> str:
+    q = " ".join((query or "").strip(" .؟?،,").split())
+    q = re.sub(r"^(?:عن|على|علي)\s+", "", q)
+    return q.strip(" .؟?،,")
+
+
+def _site_key(name: str) -> str:
+    return _SITE_ALIASES.get(" ".join((name or "").lower().split()),
+                             "google")
+
+
+def extract_site_search(command: str):
+    """(site_key, query) for explicit site-search commands, else None.
+
+    «افتح جوجل دور علي سعر الدولار» -> ("google", "سعر الدولار")
+    «افتح يوتيوب دور على اغنية كذا»  -> ("youtube", "اغنية كذا")
+    «ابحث في جوجل عن سعر الدهب»     -> ("google", "سعر الدهب")
+    Plain «افتح جوجل» (no query) -> None (stays open_url).
+    """
+    c = _WAKE_PREFIX.sub("", (command or "").strip())
+    for pattern in (_OPEN_SITE_SEARCH, _SEARCH_IN_SITE, _SITE_FIRST_SEARCH):
+        m = pattern.search(c)
+        if m:
+            query = _clean_query(m.group(2))
+            if query and query not in _FILLER_ONLY:
+                return _site_key(m.group(1)), query
+            return None
+    return None
+
+
+def _search_action(query: str, risk: str, site: str = "google") -> Action:
+    q = _clean_query(query)
     # A browser search opens a page: yellow (confirm in live mode), unless the
     # command itself is red, in which case the red manual gate stays.
-    return Action("search", "https://www.google.com/search?q=" + quote_plus(q),
+    base = _SITE_SEARCH_URL.get(site, _SITE_SEARCH_URL["google"])
+    return Action("search", base + quote_plus(q),
                   q, "red" if risk == "red" else "yellow")
 
 def plan_rules(command: str) -> Plan:
@@ -230,9 +304,21 @@ def plan_rules(command: str) -> Plan:
         return Plan(c, [Action("answer", "", spoken,
                                "red" if risk == "red" else "green")],
                     "assistant-status")
+    # Explicit site search first: «افتح جوجل دور علي سعر الدولار» must
+    # search «سعر الدولار» only, never the whole command (Ahmed bug).
+    site_search = extract_site_search(c)
+    if site_search:
+        site, query = site_search
+        return Plan(c, [_search_action(query, risk, site)])
+    c = _WAKE_PREFIX.sub("", c)
     m = SEARCH_VERB.search(c)
     if m and m.group(1).strip(" .؟?"):
-        return Plan(c, [_search_action(m.group(1), risk)])
+        query, site = m.group(1), "google"
+        trailing = _TRAILING_SITE.search(query)
+        if trailing:      # «ابحث عن سعر الدولار في جوجل»
+            site = _site_key(trailing.group(1))
+            query = query[:trailing.start()]
+        return Plan(command.strip(), [_search_action(query, risk, site)])
     m = re.search(r"https?://\S+", c)
     if m:
         return Plan(c, [Action("open_url", m.group(0), "", risk)])
