@@ -371,7 +371,7 @@ class Speaker:
     def speaking_until(self):
         return self._speaking_until
 
-    def speak(self, text, block=False):
+    def speak(self, text, block=False, on_start=None):
         text = truncate_for_speech(text)
         if not text:
             return False
@@ -380,13 +380,13 @@ class Speaker:
             self._stopped = False
             self.last_text = text
         if block:
-            return self._speak_now(text)
+            return self._speak_now(text, on_start)
         self._thread = threading.Thread(
-            target=self._speak_now, args=(text,), daemon=True)
+            target=self._speak_now, args=(text, on_start), daemon=True)
         self._thread.start()
         return True
 
-    def _speak_now(self, text):
+    def _speak_now(self, text, on_start=None):
         fd, wav_path = tempfile.mkstemp(suffix=".wav", prefix="va-tts-")
         os.close(fd)
         try:
@@ -398,6 +398,13 @@ class Speaker:
                 if self._stopped:
                     return False
                 self._speaking_until = time.time() + seconds
+            if on_start is not None:
+                # Playback is starting now with a known duration: the
+                # pill typewriter syncs word reveal to this exactly.
+                try:
+                    on_start(seconds)
+                except Exception:
+                    pass
             self._play(wav_path, seconds)
             return True
         finally:
@@ -479,14 +486,15 @@ def _speaker(backend=None, config=None):
     return _default_speaker
 
 
-def speak(text, backend=None, block=False, config=None):
+def speak(text, backend=None, block=False, config=None, on_start=None):
     """Speak text (non-blocking unless block=True). Returns True if queued.
 
     Backend is chosen local-first (Piper > SAPI-Arabic > NAMAA > Edge-if-
     enabled > Null). With only Null available the text is recorded, not
     heard — check tts_status() for the honest picture.
     """
-    return _speaker(backend, config).speak(text, block=block)
+    return _speaker(backend, config).speak(text, block=block,
+                                           on_start=on_start)
 
 
 def stop():

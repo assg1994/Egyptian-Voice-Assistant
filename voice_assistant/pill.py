@@ -12,24 +12,32 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# Live phase labels (Ahmed: every phase written, from real events).
 STATE_LABELS_AR = {
     "listening": "بيسمعك",
     "thinking": "بيفكر",
-    "confirming": "قول تمام أو لأ",
+    "answering": "بيجاوب",
+    "searching": "بيدور",
+    "browsing": "بيتصفح",
+    "opening": "بيفتح",
+    "confirming": "مستني تمام أو لأ",
     "executing": "بينفذ",
     "done": "خلص",
     "error": "حصلت مشكلة",
-    "paused": "واقف مؤقتًا",
+    "paused": "واقف",
 }
 
 
 def pill_env(state: str, label: str | None = None, sub: str = "",
-             seconds: float = 4.0) -> dict:
+             seconds: float = 4.0, typewriter_seconds: float = 0.0) -> dict:
     return {
         "VA_PILL_STATE": state,
         "VA_PILL_LABEL": label or STATE_LABELS_AR.get(state, state),
-        "VA_PILL_SUB": sub,
+        # Panel auto-grows upward with the text; cap only for env sanity.
+        "VA_PILL_SUB": (sub or "")[:600],
         "VA_PILL_SECONDS": str(seconds),
+        # >0: reveal sub word-by-word over this many seconds (TTS sync).
+        "VA_PILL_TYPEWRITER_SECONDS": str(typewriter_seconds),
     }
 
 
@@ -52,13 +60,15 @@ def _kill_current() -> None:
 
 
 def show_pill(state: str, label: str | None = None, sub: str = "",
-              seconds: float = 4.0) -> subprocess.Popen | None:
+              seconds: float = 4.0,
+              typewriter_seconds: float = 0.0) -> subprocess.Popen | None:
     """Show the pill without stealing focus; None off Windows / on error."""
     if sys.platform != "win32":
         return None
     _kill_current()
     script = ROOT / "scripts" / "status-pill.ps1"
-    env = dict(os.environ, **pill_env(state, label, sub, seconds))
+    env = dict(os.environ, **pill_env(state, label, sub, seconds,
+                                          typewriter_seconds))
     try:
         global _current
         _current = subprocess.Popen(

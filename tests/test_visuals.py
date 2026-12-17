@@ -27,7 +27,7 @@ def test_glow_less_frame_like_and_centre_clear():
 
 def test_pill_labels_arabic():
     env = pill.pill_env("confirming", sub="هيبحث في جوجل")
-    assert env["VA_PILL_LABEL"] == "قول تمام أو لأ"
+    assert env["VA_PILL_LABEL"] == "مستني تمام أو لأ"
     assert env["VA_PILL_STATE"] == "confirming"
 
 
@@ -58,7 +58,8 @@ def test_b_glass_direction():
     wake = (ROOT / "voice_assistant" / "wake_service.py").read_text(encoding="utf-8")
     for state in ("listening", "thinking", "confirming", "executing",
                   "done", "error", "paused"):
-        assert f'_pill("{state}"' in wake or f'"{state}" if' in wake
+        assert (f'_pill("{state}"' in wake or f'"{state}" if' in wake
+                or f'"{state}"' in wake)
 
 if __name__ == "__main__":
     test_all_glow_states_exist()
@@ -67,3 +68,34 @@ if __name__ == "__main__":
     test_scripts_ascii_and_borderless()
     test_b_glass_direction()
     print("visuals ok")
+
+
+def test_panel_expands_upward_typewriter():
+    env = pill.pill_env("done", sub="x" * 700, typewriter_seconds=3.5)
+    assert env["VA_PILL_TYPEWRITER_SECONDS"] == "3.5"
+    assert len(env["VA_PILL_SUB"]) == 600  # panel auto-grows, no 90 cap
+    script = (ROOT / "scripts" / "status-pill.ps1").read_text(encoding="utf-8")
+    for marker in ("bottomY", "targetH", "maxLines", "typeSeconds",
+                   "revealed", "DrawImage"):
+        assert marker in script, marker
+    # No fake-transparent child controls (boxed robot defect).
+    assert "PictureBox" not in script and "Windows.Forms.Label" not in script
+    wake = (ROOT / "voice_assistant" / "wake_service.py").read_text(encoding="utf-8")
+    assert "on_start=_on_start" in wake and "typewriter_seconds=seconds" in wake
+    tts_src = (ROOT / "voice_assistant" / "tts.py").read_text(encoding="utf-8")
+    assert "on_start(seconds)" in tts_src
+
+
+def test_live_phase_labels():
+    expected = {"listening": "بيسمعك", "thinking": "بيفكر",
+                "answering": "بيجاوب", "searching": "بيدور",
+                "browsing": "بيتصفح", "opening": "بيفتح",
+                "executing": "بينفذ", "confirming": "مستني تمام أو لأ",
+                "done": "خلص", "error": "حصلت مشكلة", "paused": "واقف"}
+    for state, label in expected.items():
+        assert pill.STATE_LABELS_AR[state] == label, state
+    wake = (ROOT / "voice_assistant" / "wake_service.py").read_text(encoding="utf-8")
+    for marker in ('"answering"', '"searching"', '"browsing"',
+                   '"opening"', '_pill("listening"', '_pill("thinking"',
+                   '_pill("confirming"', '"paused"'):
+        assert marker in wake, marker

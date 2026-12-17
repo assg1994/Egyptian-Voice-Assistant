@@ -376,16 +376,19 @@ class WakeService:
         from .executor import ShellBrowserExecutor
         return ShellBrowserExecutor()
 
-    def _pill(self, state: str, sub: str = "", seconds: float = 4.0) -> None:
-        """B-glass status pill: visual companion, never blocks/focuses."""
+    def _pill(self, state: str, sub: str = "", seconds: float = 4.0,
+              typewriter_seconds: float = 0.0) -> None:
+        """B-glass panel: expands upward, auto-grows with text, and with
+        typewriter_seconds reveals words in sync with the spoken reply."""
         if not self.cfg.get("pill_enabled", True):
             return
         try:
             if self.pill_show is not None:
-                self.pill_show(state, sub[:90], seconds)
+                self.pill_show(state, sub, seconds)
             elif not self.dry_run:
                 from .pill import show_pill
-                show_pill(state, sub=sub[:90], seconds=seconds)
+                show_pill(state, sub=sub, seconds=seconds,
+                          typewriter_seconds=typewriter_seconds)
         except Exception:
             pass
 
@@ -483,8 +486,12 @@ class WakeService:
                     # planner/TTS owner produces kind="answer" with the
                     # spoken text in value; here we just speak/show it.
                     self._event("answer")
-                    self._pill("done", action.value or action.target, 6)
-                    self._speak(action.value or action.target)
+                    answer = action.value or action.target
+                    if self._speak(answer, pill_state="answering",
+                                   pill_sub=answer):
+                        self._pill("done", answer, 4)
+                    else:
+                        self._pill("done", answer, 6)
                     continue
                 if action.kind == "note":
                     self._event("note")
@@ -495,7 +502,10 @@ class WakeService:
                         self._event("cancelled", action_kind=action.kind)
                         continue
                 self.glow.set_state("executing")
-                self._pill("executing", describe_plan_ar(plan), 6)
+                # Real phase per action kind, shown while it runs.
+                phase = {"search": "searching",
+                         "open_url": "opening"}.get(action.kind, "executing")
+                self._pill(phase, describe_plan_ar(plan), 8)
                 executor = self._executor()
                 try:
                     result = executor.run(action)
@@ -509,8 +519,11 @@ class WakeService:
                 if result.get("blocked") and action.kind == "search":
                     # Honest block report + fallback offer, never bypass.
                     self._event("search_blocked")
-                    self._speak("جوجل وقف البحث ده دلوقتي. "
-                                "أجرب أبحث في بينج؟")
+                    blocked_msg = ("جوجل وقف البحث ده دلوقتي. "
+                                   "أجرب أبحث في بينج؟")
+                    if not self._speak(blocked_msg, pill_state="error",
+                                       pill_sub=blocked_msg):
+                        self._pill("error", blocked_msg, 6)
                     from .core import Action as _Action, Plan as _Plan
                     from urllib.parse import quote_plus as _qp
                     fallback = _Plan(command, [_Action(
@@ -518,6 +531,8 @@ class WakeService:
                         "https://www.bing.com/search?q=" + _qp(action.value),
                         action.value, "yellow")], "fallback")
                     if self._confirm(fallback, next_segment):
+                        self._pill("browsing", "بيبحث في بينج عن: "
+                                   + action.value, 8)
                         fb_executor = self._executor()
                         fb_result = fb_executor.run(fallback.actions[0])
                         self._event("fallback_executed",
@@ -536,7 +551,8 @@ class WakeService:
         except Exception:
             return False
 
-    def _speak(self, text: str) -> bool:
+    def _speak(self, text: str, pill_state: str = "",
+               pill_sub: str = "") -> bool:
         """Speak in Egyptian Arabic; True only if real TTS spoke.
 
         Ahmed: «الشاشه اللي بتطلع خليه يرد بالعربي بدالها» — spoken
@@ -544,8 +560,19 @@ class WakeService:
         """
         if not text:
             return False
+
+        def _on_start(seconds: float) -> None:
+            # Fired at playback start with the exact wav duration: the
+            # panel expands upward and writes words as they are spoken,
+            # then holds the full text briefly before fading.
+            if pill_state:
+                self._pill(pill_state, pill_sub or text,
+                           seconds=seconds + 3.0,
+                           typewriter_seconds=seconds)
+
         if self.speaker is not None:
             try:
+                _on_start(max(1.0, 0.4 * len(text.split())))
                 return bool(self.speaker(text))
             except Exception:
                 return False
@@ -555,7 +582,8 @@ class WakeService:
             if chosen and chosen != "null":
                 # Block so our own voice is not re-heard as a command;
                 # queued segments are dropped after each activation.
-                return bool(tts.speak(text, block=True, config=self.cfg))
+                return bool(tts.speak(text, block=True, config=self.cfg,
+                                      on_start=_on_start))
         except Exception:
             pass
         return False
@@ -619,9 +647,9 @@ class WakeService:
             return self._confirm_dialog(plan, next_segment)
         prompt = describe_plan_ar(plan).replace("\n", "، ") + " تمام؟"
         self.glow.set_state("confirming")
-        self._pill("confirming", describe_plan_ar(plan), 15)
         self._event("voice_confirm_prompt")
-        if not self._speak(prompt):
+        if not self._speak(prompt, pill_state="confirming",
+                           pill_sub=describe_plan_ar(plan)):
             return self._confirm_dialog(plan, next_segment)
         self.glow.set_state("listening")
         self._pill("confirming", describe_plan_ar(plan), 15)
