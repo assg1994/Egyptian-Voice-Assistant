@@ -16,7 +16,7 @@
 # Everything custom-painted (no child controls): WinForms child controls
 # Label fake transparency and paint boxy rectangles over acrylic;
 # direct GDI+ keeps the robot cutout transparent and borders clean.
-# Clean bubble-card popup (soft shadow, rounded, minimal) v8.
+# Clean bubble-card popup (opaque glass, single border, no halo) v10.
 # Anti-flicker v6/v7: ONE persistent process. Bubble is PRE-SIZED to
 # the final text height before reveal (geometry never changes during
 # typewriter); pill/bubble backgrounds are rendered ONCE to cached
@@ -66,9 +66,9 @@ public static class VaGlass {
 "@
 }
 function Enable-Glass { param($Form)
-    $ok = $false
-    try { $ok = [VaGlass]::EnableAcrylic($Form.Handle, -870313461) } catch {}
-    if (-not $ok) { $Form.Opacity = 0.96 } else { $Form.Opacity = 0.98 }
+    # Opaque glass look via cached gradient+sheen only. Acrylic blur
+    # caused an outer halo and let background UI show through.
+    $Form.Opacity = 1.0
 }
 
 $script:label = $env:VA_PILL_LABEL
@@ -291,7 +291,7 @@ function Paint-GlassBody { param($G, [int]$Wid, [int]$Hei, [float]$Rad,
 function Paint-Border { param($G, [int]$Wid, [int]$Hei, [float]$Rad)
     $path = New-RoundedPath 0.75 0.75 ($Wid - 1.5) ($Hei - 1.5) ($Rad - 0.75)
     $pen = New-Object System.Drawing.Pen(
-        [System.Drawing.Color]::FromArgb(150, 255, 226, 170), 1.2)
+        [System.Drawing.Color]::FromArgb(90, 255, 226, 170), 1.0)
     $G.DrawPath($pen, $path)
     $pen.Dispose(); $path.Dispose()
 }
@@ -304,19 +304,6 @@ function Init-Graphics { param($G)
 
 
 
-function Paint-SoftShadow { param($G, [int]$Wid, [int]$Hei, [float]$Rad)
-    # Layered translucent rounded rects = soft drop shadow, painted
-    # once into the cached background (never per frame).
-    for ($i = 10; $i -ge 1; $i--) {
-        $alpha = [int](7 + (10 - $i) * 3)
-        $brush = New-Object System.Drawing.SolidBrush(
-            [System.Drawing.Color]::FromArgb($alpha, 0, 0, 0))
-        $path = New-RoundedPath (-$i) (-$i + 4) ($Wid + 2 * $i) `
-            ($Hei + 2 * $i) ($Rad + $i)
-        $G.FillPath($brush, $path)
-        $path.Dispose(); $brush.Dispose()
-    }
-}
 
 # --- Cached background bitmaps: rendered once per state/size, then
 # blitted every frame. Rounded edges are drawn a single time with
@@ -331,8 +318,7 @@ function Build-PillBg {
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     Init-Graphics $g
     $g.TranslateTransform($script:shadowPad, $script:shadowPad)
-    Paint-SoftShadow $g $script:pillW $script:pillH $script:pillRadius
-    $body = Paint-GlassBody $g $script:pillW $script:pillH $script:pillRadius 238 238
+    $body = Paint-GlassBody $g $script:pillW $script:pillH $script:pillRadius 255 255
     if ($script:robot) {
         $divPen = New-Object System.Drawing.Pen(
             [System.Drawing.Color]::FromArgb(46, 255, 255, 255), 1)
@@ -358,10 +344,9 @@ function Build-BubbleBg {
     Init-Graphics $g
     $g.TranslateTransform($script:shadowPad, $script:shadowPad)
     $g.TranslateTransform(0, (Get-CardTop))
-    Paint-SoftShadow $g $script:bubbleW ([int]$script:cardH) $script:bubbleRadius
     $cardHei = [int]$script:cardH
     $tailBrush = New-Object System.Drawing.SolidBrush(
-        [System.Drawing.Color]::FromArgb(238, 13, 20, 36))
+        [System.Drawing.Color]::FromArgb(255, 13, 20, 36))
     $tail = New-Object System.Drawing.Drawing2D.GraphicsPath
     $pts = @(
         (New-Object System.Drawing.PointF(($script:tailCx - 11), ($cardHei - 3))),
@@ -370,13 +355,13 @@ function Build-BubbleBg {
     $tail.AddPolygon($pts)
     $g.FillPath($tailBrush, $tail)
     $tailPen = New-Object System.Drawing.Pen(
-        [System.Drawing.Color]::FromArgb(120, 255, 226, 170), 1.1)
+        [System.Drawing.Color]::FromArgb(70, 255, 226, 170), 1.0)
     $g.DrawLine($tailPen, ($script:tailCx - 11), ($cardHei - 2),
                 $script:tailCx, ($cardHei + $script:tailH - 1))
     $g.DrawLine($tailPen, $script:tailCx, ($cardHei + $script:tailH - 1),
                 ($script:tailCx + 11), ($cardHei - 2))
     $tailPen.Dispose(); $tailBrush.Dispose(); $tail.Dispose()
-    $body = Paint-GlassBody $g $script:bubbleW $cardHei $script:bubbleRadius 240 240
+    $body = Paint-GlassBody $g $script:bubbleW $cardHei $script:bubbleRadius 255 255
     $g.ResetClip()
     Paint-Border $g $script:bubbleW $cardHei $script:bubbleRadius
     $body.Dispose()
@@ -390,8 +375,8 @@ $pill = New-GlassForm ($script:pillW + 2 * $script:shadowPad) `
 $pill.Location = New-Object System.Drawing.Point(
     ($script:leftX - $script:shadowPad),
     ($script:pillTopY - $script:shadowPad))
-$rp = New-RoundedPath 0 0 ($script:pillW + 2 * $script:shadowPad) `
-    ($script:pillH + 2 * $script:shadowPad) ($script:pillRadius + $script:shadowPad)
+$rp = New-RoundedPath $script:shadowPad $script:shadowPad `
+    $script:pillW $script:pillH $script:pillRadius
 $pill.Region = New-Object System.Drawing.Region($rp)
 $rp.Dispose()
 $pill.Add_Paint({
@@ -409,11 +394,11 @@ $pill.Add_Paint({
             'browsing','thinking','executing','opening')) {
             $bh = [int]($bh * (0.72 + 0.28 *
                 [Math]::Sin($script:phase + $i * 1.1)))
-            if ($bh -lt 5) { $bh = 5 }
+            if ($bh -lt 10) { $bh = 10 }
         }
         $x = 28 + $i * 9
         $y = [int](($script:pillH - $bh) / 2)
-        $bar = New-RoundedPath $x $y 5 $bh 2.5
+        $bar = New-RoundedPath $x $y 5 $bh 2
         $g.FillPath($brush, $bar)
         $bar.Dispose()
     }
@@ -445,10 +430,8 @@ function Set-BubbleGeometry {
         $script:regionCardH -ge 0) { return }
     $script:regionCardH = $script:cardH
     $topY = Get-CardTop
-    $cardPath = New-RoundedPath 0 ($topY) `
-        ($script:bubbleW + 2 * $script:shadowPad) `
-        ($script:cardH + 2 * $script:shadowPad) `
-        ($script:bubbleRadius + $script:shadowPad)
+    $cardPath = New-RoundedPath $script:shadowPad ($topY + $script:shadowPad) `
+        $script:bubbleW $script:cardH $script:bubbleRadius
     $region = New-Object System.Drawing.Region($cardPath)
     $tail = New-Object System.Drawing.Drawing2D.GraphicsPath
     $pts = @(
