@@ -90,7 +90,10 @@ _PROGRESS = re.compile(
 # Bare «إيه الأخبار» (nothing after it) = ask Muse. «أخبار الطقس/الدولار»
 # is news/weather and stays with answers.py / the browser path.
 _BARE_NEWS = re.compile(r"^(طيب |طب |ها )?ايه الاخبار( يا مساعد)?$")
-_SEARCH_OPEN = re.compile(r"^(دور|ابحث|افتح|شوفلي|هاتلي)\b")
+# Screen-control verbs are commands TO the app, not status questions:
+# «اكتب لموسي خلصت الشغل» is dictation, «ابعت» is send (Ahmed 2026-12-17).
+_SEARCH_OPEN = re.compile(
+    r"^(دور|ابحث|افتح|شوفلي|هاتلي|اكتب|ابعت|ارسل|دوس|اضغط|شوف انا)\b")
 
 
 def detect_status_intent(command):

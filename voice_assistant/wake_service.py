@@ -319,6 +319,12 @@ def describe_plan_ar(plan: Plan) -> str:
                 parts.append(describe_ar(json.loads(a.value or "{}")))
             except Exception:
                 parts.append(a.target)
+        elif a.kind == "screen":
+            try:
+                from .screen_control import describe_ar
+                parts.append(describe_ar(json.loads(a.value or "{}")))
+            except Exception:
+                parts.append(a.target)
         else:
             parts.append(f"{a.kind}: {a.target or a.value}")
     return "\n".join(parts) or "مفيش إجراء واضح."
@@ -364,6 +370,7 @@ class WakeService:
     paused: bool = False
     _awaiting_command_until: float = 0.0
     _last_activation: float = 0.0
+    _last_dictation: dict = field(default_factory=dict)
 
     def __post_init__(self):
         self.detector = WakeWordDetector.from_config(self.cfg)
@@ -514,6 +521,9 @@ class WakeService:
                 if action.kind in ("choose_app", "choose_close"):
                     self._choose_app(action, next_segment)
                     continue
+                if action.kind == "screen":
+                    self._run_screen(action, plan, next_segment)
+                    continue
                 if action.risk == "yellow":
                     if not self._confirm(plan, next_segment):
                         self._event("cancelled", action_kind=action.kind)
@@ -613,6 +623,55 @@ class WakeService:
                 "مش هقفله من هنا", False)
             return
         self._close_with_force_option(entry, next_segment)
+
+    def _run_screen(self, action, plan, next_segment) -> None:
+        """Screen-aware control: describe / dictate / send / click.
+
+        Dictation preview is spoken + shown in the bubble and confirmed
+        before typing.  Bare «ابعت/ارسل» then sends directly (Ahmed
+        override) ONLY with a recent dictation; without one it asks.
+        """
+        from .screen_control import execute_screen, send_allowed
+        try:
+            spec = json.loads(action.value or "{}")
+        except Exception:
+            spec = {}
+        op = spec.get("op", "")
+        if op == "send" and not send_allowed(
+                self._last_dictation.get("ts")):
+            from .core import Action as _A, Plan as _P
+            ask = _P("", [_A(
+                "note", "",
+                "مفيش رسالة كتبتها من شوية، أبعت اللي موجود في الخانة؟",
+                "yellow")], "send-ask")
+            if not self._confirm(ask, next_segment):
+                self._event("send_cancelled_no_dictation")
+                return
+        elif action.risk == "yellow" and op != "send":
+            # Preview in bubble + voice confirm before typing/clicking.
+            if not self._confirm(plan, next_segment):
+                self._event("cancelled", action_kind=action.kind)
+                return
+        if op == "send" and self._last_dictation.get("window"):
+            spec = {**spec, "window": self._last_dictation["window"]}
+        self.glow.set_state("executing")
+        phase = {"describe": "thinking", "dictate": "executing",
+                 "send": "executing", "click": "executing"}.get(
+                     op, "executing")
+        self._pill(phase, describe_plan_ar(plan), 8)
+        if self.dry_run:
+            result = {"ok": True, "spoken_ar": "دي تجربة، منفذتش حاجة"}
+        else:
+            result = execute_screen(spec)
+        self._event("screen", op=op, ok=bool(result.get("ok")))
+        if op == "dictate" and result.get("ok"):
+            self._last_dictation = {
+                "ts": time.time(), "text": spec.get("text", ""),
+                "window": spec.get("window", "")}
+        if op == "send" and result.get("ok"):
+            self._last_dictation = {}
+        self._speak_result(result.get("spoken_ar", ""),
+                           bool(result.get("ok")))
 
     def _close_with_force_option(self, entry, next_segment) -> None:
         from .apps import close_app_force, close_app_graceful

@@ -209,6 +209,12 @@ def classify_action(kind: str, target: str = "", value: str = "") -> str:
             return risk_of(json.loads(value or "{}"))
         except Exception:
             return "yellow"
+    if kind == "screen":
+        try:
+            from .screen_control import risk_of
+            return risk_of(json.loads(value or "{}"))
+        except Exception:
+            return "yellow"
     # Unknown kind: yellow by default, red if its content is red.
     return "red" if classify(target + " " + value) == "red" else "yellow"
 
@@ -369,6 +375,19 @@ def plan_rules(command: str) -> Plan:
         return Plan(c, [Action("answer", "", spoken,
                                "red" if risk == "red" else "green")],
                     "assistant-status")
+    # Screen-aware control (Ahmed 2026-12-17): «شوف انا شايف ايه»,
+    # «اكتب لميوز كذا», bare «ابعت/ارسل» sends his dictated message
+    # (explicit override; «ابعت ايميل» is not bare and stays red).
+    try:
+        from .screen_control import parse_screen_command, risk_of as _srisk
+        screen_spec = parse_screen_command(c)
+    except Exception:
+        screen_spec = None
+    if screen_spec:
+        return Plan(c, [Action(
+            "screen", screen_spec.get("op", ""),
+            json.dumps(screen_spec, ensure_ascii=False),
+            _srisk(screen_spec))], "screen")
     # Explicit site search first: «افتح جوجل دور علي سعر الدولار» must
     # search «سعر الدولار» only, never the whole command (Ahmed bug).
     site_search = extract_site_search(c)
