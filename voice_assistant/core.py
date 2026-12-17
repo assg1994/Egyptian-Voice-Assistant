@@ -199,6 +199,16 @@ def classify_action(kind: str, target: str = "", value: str = "") -> str:
         # Clicking «Send»/«حذف»/«ادفع» *is* the red act itself.
         label = target or value
         return "red" if classify(label) == "red" else "yellow"
+    if kind in ("open_app", "close_app"):
+        return "yellow"       # launching/closing always confirms
+    if kind in ("choose_app", "choose_close"):
+        return "green"        # asking «تقصد كذا ولا كذا؟» executes nothing
+    if kind == "device":
+        try:
+            from .device_control import risk_of
+            return risk_of(json.loads(value or "{}"))
+        except Exception:
+            return "yellow"
     # Unknown kind: yellow by default, red if its content is red.
     return "red" if classify(target + " " + value) == "red" else "yellow"
 
@@ -288,6 +298,61 @@ def _search_action(query: str, risk: str, site: str = "google") -> Action:
     return Action("search", base + quote_plus(q),
                   q, "red" if risk == "red" else "yellow")
 
+# --- Device settings + installed apps (Ahmed 2026-12-17) ------------------
+# «علي الصوت للنص» / «قلل الاضاءه 20%» / «تحكم كامل في كل الاعدادات» /
+# «افتح كروم» / «وقف تطبيق كذا».  Ambiguous app -> spoken choices
+# («تقصد كذا ولا كذا؟»), never a guessed launch/close.
+_OPEN_APP = re.compile(
+    r"^(?:افتحلي|افتحي|افتح|شغلي|شغل|open|launch|start)\s+(?:تطبيق\s+|برنامج\s+)?(.+)$", re.I)
+_CLOSE_APP = re.compile(
+    r"^(?:اقفللي|اقفلي|اقفل|وقفلي|وقف|سكري|سكر|close|stop|kill)\s+"
+    r"(?:تطبيق\s+|برنامج\s+)?(.+)$", re.I)
+_SITE_ONLY = {"جوجل", "google", "يوتيوب", "youtube", "لينكدإن", "لينكد ان",
+              "linkedin", "جيتهاب", "جيت هاب", "github"}
+
+
+def _device_or_app_plan(command: str, risk: str):
+    c = _WAKE_PREFIX.sub("", command.strip())
+    try:
+        from .device_control import parse_device_command, risk_of
+        spec = parse_device_command(c)
+    except Exception:
+        spec = None
+    if spec:
+        return Plan(command.strip(), [Action(
+            "device", spec.get("op", ""), json.dumps(spec, ensure_ascii=False),
+            "red" if risk == "red" else risk_of(spec))], "device")
+    close = _CLOSE_APP.search(c)
+    opened = None if close else _OPEN_APP.search(c)
+    match = close or opened
+    if not match:
+        return None
+    query = _clean_query(match.group(1))
+    if not query or _norm(query) in _SITE_ONLY or "://" in query:
+        return None
+    try:
+        from .apps import match_app
+        from dataclasses import asdict as _asdict
+        best, candidates, confident = match_app(query)
+    except Exception:
+        best, candidates, confident = None, [], False
+    verb = "أقفل" if close else "أفتح"
+    if best is None:
+        return Plan(command.strip(), [Action(
+            "answer", "app-not-found",
+            f"مش لاقي تطبيق اسمه {query} على الجهاز", "green")], "apps")
+    if not confident and len(candidates) > 1:
+        kind = "choose_close" if close else "choose_app"
+        return Plan(command.strip(), [Action(
+            kind, query,
+            json.dumps([_asdict(e) for e in candidates],
+                       ensure_ascii=False), "green")], "apps")
+    kind = "close_app" if close else "open_app"
+    return Plan(command.strip(), [Action(
+        kind, best.launch, best.name,
+        "red" if risk == "red" else "yellow")], "apps")
+
+
 def plan_rules(command: str) -> Plan:
     """Deterministic Egyptian-Arabic/English intent planner (offline, free)."""
     c = command.strip()
@@ -310,6 +375,9 @@ def plan_rules(command: str) -> Plan:
     if site_search:
         site, query = site_search
         return Plan(c, [_search_action(query, risk, site)])
+    device_or_app = _device_or_app_plan(c, risk)
+    if device_or_app is not None:
+        return device_or_app
     c = _WAKE_PREFIX.sub("", c)
     m = SEARCH_VERB.search(c)
     if m and m.group(1).strip(" .؟?"):

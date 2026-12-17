@@ -12,7 +12,8 @@ from urllib.parse import urlparse
 from .core import Action, ROOT, confirm, log, KILL
 
 KNOWN_KINDS = ("open_url", "search", "type", "click_text", "screenshot",
-               "wait", "note")
+               "wait", "note", "answer", "device", "open_app",
+               "close_app", "choose_app", "choose_close")
 MAX_WAIT_SECONDS = 30.0
 
 
@@ -403,6 +404,35 @@ def run_plan(plan, executor, auto_yes: bool = False, input_fn=input, mode: str =
                  "spoken": spoken})
             results.append(r)
             continue
+        if a.kind in ("device", "open_app", "close_app",
+                      "choose_app", "choose_close"):
+            # Device/app actions run through their own modules (the wake
+            # service adds spoken choices/force-confirm on top).
+            import json as _json
+            if a.kind == "device":
+                from .device_control import execute_device
+                res = execute_device(_json.loads(a.value or "{}"))
+                r = {"kind": a.kind, "target": a.target,
+                     "ok": bool(res.get("ok")),
+                     "detail": res.get("spoken_ar", ""), "mode": "live",
+                     "verified": bool(res.get("ok")), "seconds": 0}
+            elif a.kind in ("choose_app", "choose_close"):
+                names = [e.get("name", "")
+                         for e in _json.loads(a.value or "[]")]
+                r = {"kind": a.kind, "target": a.target, "ok": False,
+                     "detail": "ambiguous, choices: " + " | ".join(names),
+                     "mode": "live", "verified": False, "seconds": 0}
+            else:
+                from .apps import (AppEntry, close_app_graceful,
+                                   launch_app)
+                entry = AppEntry(name=a.value, launch=a.target)
+                res = (launch_app(entry) if a.kind == "open_app"
+                       else close_app_graceful(entry))
+                r = {"kind": a.kind, "target": a.target,
+                     "ok": bool(res.get("ok")),
+                     "detail": res.get("detail", ""), "mode": "live",
+                     "verified": bool(res.get("ok")), "seconds": 0}
+            log(r); results.append(r); continue
         try:
             r = executor.run(a)
         except Exception as e:

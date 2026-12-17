@@ -305,6 +305,20 @@ def describe_plan_ar(plan: Plan) -> str:
             parts.append(a.value or a.target)
         elif a.kind == "note":
             parts.append(f"سمعتك بتقول: {a.value}")
+        elif a.kind == "open_app":
+            parts.append(f"هفتح {a.value}")
+        elif a.kind == "close_app":
+            parts.append(f"هقفل {a.value}، ولو فيه شغل مش محفوظ هيطلب حفظ")
+        elif a.kind in ("choose_app", "choose_close"):
+            names = [e.get("name", "") for e in json.loads(a.value or "[]")]
+            verb = "أقفل" if a.kind == "choose_close" else "أفتح"
+            parts.append(f"تقصد {verb} " + " ولا ".join(names) + "؟")
+        elif a.kind == "device":
+            try:
+                from .device_control import describe_ar
+                parts.append(describe_ar(json.loads(a.value or "{}")))
+            except Exception:
+                parts.append(a.target)
         else:
             parts.append(f"{a.kind}: {a.target or a.value}")
     return "\n".join(parts) or "مفيش إجراء واضح."
@@ -497,10 +511,32 @@ class WakeService:
                     self._event("note")
                     self._notify("سمعتك", describe_plan_ar(plan))
                     continue
+                if action.kind in ("choose_app", "choose_close"):
+                    self._choose_app(action, next_segment)
+                    continue
                 if action.risk == "yellow":
                     if not self._confirm(plan, next_segment):
                         self._event("cancelled", action_kind=action.kind)
                         continue
+                    # Restart/shutdown/update-install: confirm TWICE,
+                    # never silent (Ahmed's safety rule).
+                    try:
+                        spec = json.loads(action.value or "{}") \
+                            if action.kind == "device" else {}
+                    except Exception:
+                        spec = {}
+                    if spec.get("confirm_twice"):
+                        from .core import Action as _A, Plan as _P
+                        again = _P(command, [_A(
+                            "note", "",
+                            "متأكد؟ ده إجراء كبير ومش هيتلغي بعد ما يبدأ",
+                            "yellow")], "confirm-twice")
+                        if not self._confirm(again, next_segment):
+                            self._event("cancelled_second_confirm")
+                            continue
+                if action.kind in ("device", "open_app", "close_app"):
+                    self._run_device_or_app(action, next_segment)
+                    continue
                 self.glow.set_state("executing")
                 # Real phase per action kind, shown while it runs.
                 phase = {"search": "searching",
@@ -540,6 +576,131 @@ class WakeService:
                                     blocked=bool(fb_result.get("blocked")))
         finally:
             self.glow.hide()
+
+    # -- apps + device settings --------------------------------------
+    def _speak_result(self, text: str, ok: bool = True) -> None:
+        if not self._speak(text, pill_state="answering", pill_sub=text):
+            self._pill("done" if ok else "error", text, 6)
+
+    def _run_device_or_app(self, action, next_segment) -> None:
+        from .apps import AppEntry, is_protected, launch_app
+        self.glow.set_state("executing")
+        self._pill("executing", describe_plan_ar(
+            Plan("", [action])), 8)
+        if action.kind == "device":
+            from .device_control import execute_device
+            spec = json.loads(action.value or "{}")
+            result = execute_device(spec) if not self.dry_run else {
+                "ok": True, "spoken_ar": "دي تجربة، منفذتش حاجة"}
+            self._event("device", op=spec.get("op"),
+                        ok=bool(result.get("ok")))
+            self._speak_result(result.get("spoken_ar", ""),
+                               bool(result.get("ok")))
+            return
+        entry = AppEntry(name=action.value, launch=action.target)
+        if action.kind == "open_app":
+            result = launch_app(entry) if not self.dry_run else {
+                "ok": True, "detail": "dry-run"}
+            self._event("open_app", ok=bool(result.get("ok")))
+            self._speak_result(
+                f"فتحت {entry.name}" if result.get("ok")
+                else f"معرفتش أفتح {entry.name}", bool(result.get("ok")))
+            return
+        # close_app: graceful first; force only on explicit confirm.
+        if is_protected(entry):
+            self._speak_result(
+                f"{entry.name} ده جزء من النظام أو المساعد نفسه، "
+                "مش هقفله من هنا", False)
+            return
+        self._close_with_force_option(entry, next_segment)
+
+    def _close_with_force_option(self, entry, next_segment) -> None:
+        from .apps import close_app_force, close_app_graceful
+        if self.dry_run:
+            self._speak_result("دي تجربة، مقفلتش حاجة")
+            return
+        result = close_app_graceful(entry)
+        self._event("close_app", ok=bool(result.get("ok")),
+                    running=bool(result.get("running")))
+        if result.get("ok"):
+            self._speak_result(f"قفلت {entry.name}")
+            return
+        if not result.get("running"):
+            self._speak_result(f"{entry.name} مش شغال أصلًا", False)
+            return
+        # Still running (unsaved work?): force needs its own explicit yes.
+        from .core import Action as _A, Plan as _P
+        force_plan = _P("", [_A(
+            "note", "",
+            f"{entry.name} لسه شغال، يمكن فيه شغل مش محفوظ. "
+            "أقفله بالقوة؟", "yellow")], "force-close")
+        if not self._confirm(force_plan, next_segment):
+            self._speak_result(f"سيبت {entry.name} شغال زي ما هو")
+            return
+        forced = close_app_force(entry)
+        self._event("close_app_force", ok=bool(forced.get("ok")))
+        self._speak_result(
+            f"قفلت {entry.name} بالقوة" if forced.get("ok")
+            else f"معرفتش أقفل {entry.name}", bool(forced.get("ok")))
+
+    def _choose_app(self, action, next_segment) -> None:
+        """«تقصد كذا ولا كذا؟» — listen for a number or a name."""
+        from .apps import AppEntry, is_protected, launch_app
+        candidates = [AppEntry(**e) for e in json.loads(action.value or "[]")]
+        if not candidates:
+            return
+        numbers = ["واحد", "اتنين", "تلاتة", "أربعة"]
+        listing = "، ".join(f"{numbers[i]} {e.name}"
+                            for i, e in enumerate(candidates))
+        verb = "أقفل" if action.kind == "choose_close" else "أفتح"
+        prompt = f"تقصد {verb} ايه؟ {listing}. قول الرقم أو الاسم."
+        self.glow.set_state("confirming")
+        if not self._speak(prompt, pill_state="confirming",
+                           pill_sub=prompt):
+            self._pill("confirming", prompt, 15)
+        self.glow.set_state("listening")
+        chosen = None
+        if self.auto_confirm is not None:
+            chosen = candidates[0] if self.auto_confirm else None
+        else:
+            deadline = time.time() + self.confirm_timeout_s
+            while time.time() < deadline and next_segment is not None:
+                seg = next_segment(min(0.5, max(0.05,
+                                                deadline - time.time())))
+                if seg is None:
+                    continue
+                heard = normalize_text(self.transcriber.transcribe(seg.audio))
+                if parse_confirm(heard) is False:
+                    break
+                for i, word in enumerate(numbers[:len(candidates)]):
+                    if word in heard or str(i + 1) in heard.split():
+                        chosen = candidates[i]
+                        break
+                if chosen is None:
+                    for entry in candidates:
+                        if normalize_text(entry.name) in heard or \
+                                heard in normalize_text(entry.name):
+                            chosen = entry
+                            break
+                if chosen is not None:
+                    break
+        self._event("app_choice", chosen=bool(chosen))
+        if chosen is None:
+            self._speak_result("خلاص، لغيت عشان مخترتش")
+            return
+        # The explicit choice is the confirmation.
+        if action.kind == "choose_close":
+            if is_protected(chosen):
+                self._speak_result(
+                    f"{chosen.name} ده جزء من النظام، مش هقفله", False)
+                return
+            self._close_with_force_option(chosen, next_segment)
+        else:
+            result = launch_app(chosen) if not self.dry_run else {
+                "ok": True}
+            self._speak_result(
+                f"فتحت {chosen.name}" if result.get("ok")
+                else f"معرفتش أفتح {chosen.name}", bool(result.get("ok")))
 
     def _tts_available(self) -> bool:
         if self.speaker is not None:
@@ -1012,11 +1173,18 @@ class TrayIcon:
         shell32.Shell_NotifyIconW(2, ctypes.byref(nid))  # NIM_DELETE
 
 
+_mutex_handle = None
+
+
 def _single_instance() -> bool:
+    """One wake service per Windows session (named mutex, kept alive
+    in a module global for the process lifetime). Two instances both
+    hear «يا مساعد» and both speak — overlapping echo."""
+    global _mutex_handle
     if sys.platform != "win32":
         return True
     import ctypes
-    handle = ctypes.windll.kernel32.CreateMutexW(
+    _mutex_handle = ctypes.windll.kernel32.CreateMutexW(
         None, False, "EgyptianVoiceAssistantWakeService")
     return ctypes.windll.kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
 
