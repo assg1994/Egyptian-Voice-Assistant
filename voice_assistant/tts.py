@@ -66,6 +66,41 @@ def truncate_for_speech(text, max_words=25):
     return cut.strip()
 
 
+def _utf8_env():
+    """Env for TTS subprocesses: force UTF-8.
+
+    Root cause of silent replies (2026-12-17): Piper's espeak phonemizer
+    returns surrogate-escaped bytes under the Windows cp1252 locale and
+    crashes with UnicodeEncodeError on any text containing «ف» (e.g.
+    «تنفيذ», «في»), so synthesize() returned None and the pill showed
+    text with no voice. PYTHONUTF8=1 fixes it (verified on the LOQ).
+    """
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def chunk_text(text, max_words=12):
+    """Split spoken text into sentence chunks for synthesis.
+
+    Long answers are synthesized chunk by chunk and concatenated, so one
+    bad chunk never silences the whole reply.
+    """
+    text = " ".join(str(text or "").split())
+    if not text:
+        return []
+    parts = re.split(r"(?<=[.؟!؛])\s+", text)
+    chunks = []
+    for part in parts:
+        words = part.split()
+        for i in range(0, len(words), max_words):
+            chunk = " ".join(words[i:i + max_words]).strip()
+            if chunk:
+                chunks.append(chunk)
+    return chunks
+
+
 # ---------------------------------------------------------------------------
 # Backends
 # ---------------------------------------------------------------------------
@@ -75,6 +110,7 @@ class Backend:
 
     def __init__(self, config=None):
         self.config = dict(config or {})
+        self.last_error = ""        # error TYPE only, never the text
 
     def available(self):
         return False
@@ -149,10 +185,15 @@ class PiperBackend(Backend):
             [self._bin(), "-m", self._model(), "-f", str(wav_path)],
             input=str(text).encode("utf-8"),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
-            creationflags=NO_WINDOW)
+            env=_utf8_env(), creationflags=NO_WINDOW)
         if proc.returncode != 0 or not os.path.isfile(wav_path) \
                 or os.path.getsize(wav_path) < 100:
+            err = proc.stderr.decode("utf-8", "replace")
+            match = re.search(r"(\w+(?:Error|Exception))", err)
+            self.last_error = match.group(1) if match else \
+                "piper_exit_%d" % proc.returncode
             return None
+        self.last_error = ""
         return str(wav_path)
 
 
@@ -174,7 +215,7 @@ class SapiBackend(Backend):
                   "$_.VoiceInfo.Name + '|' + $_.VoiceInfo.Culture.Name }")
             out = subprocess.run(
                 ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
-                capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW).stdout
+                capture_output=True, text=True, timeout=30, env=_utf8_env(), creationflags=NO_WINDOW).stdout
             for line in out.splitlines():
                 if "|" in line and line.rsplit("|", 1)[1].strip().lower(
                         ).startswith("ar"):
@@ -216,7 +257,7 @@ class SapiBackend(Backend):
                      text_path.replace("'", "''")))
             proc = subprocess.run(
                 ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
-                capture_output=True, timeout=120, creationflags=NO_WINDOW)
+                capture_output=True, timeout=120, env=_utf8_env(), creationflags=NO_WINDOW)
             if proc.returncode != 0 or not os.path.isfile(wav_path):
                 return None
             return str(wav_path)
@@ -258,11 +299,11 @@ class NamaaBackend(Backend):
         if "{text}" in cmd:
             argv = [a.replace("{text}", str(text))
                     for a in shlex.split(cmd)]
-            proc = subprocess.run(argv, capture_output=True, timeout=300, creationflags=NO_WINDOW)
+            proc = subprocess.run(argv, capture_output=True, timeout=300, env=_utf8_env(), creationflags=NO_WINDOW)
         else:
             proc = subprocess.run(shlex.split(cmd),
                                   input=str(text).encode("utf-8"),
-                                  capture_output=True, timeout=300, creationflags=NO_WINDOW)
+                                  capture_output=True, timeout=300, env=_utf8_env(), creationflags=NO_WINDOW)
         if proc.returncode != 0 or not os.path.isfile(wav_path):
             return None
         return str(wav_path)
@@ -297,13 +338,13 @@ class EdgeTtsBackend(Backend):
         proc = subprocess.run(
             ["edge-tts", "--voice", voice, "--text", str(text),
              "--write-media", mp3_path],
-            capture_output=True, timeout=60, creationflags=NO_WINDOW)
+            capture_output=True, timeout=60, env=_utf8_env(), creationflags=NO_WINDOW)
         if proc.returncode != 0 or not os.path.isfile(mp3_path):
             return None
         if shutil.which("ffmpeg"):
             conv = subprocess.run(
                 ["ffmpeg", "-y", "-v", "error", "-i", mp3_path,
-                 str(wav_path)], capture_output=True, timeout=60, creationflags=NO_WINDOW)
+                 str(wav_path)], capture_output=True, timeout=60, env=_utf8_env(), creationflags=NO_WINDOW)
             if conv.returncode == 0 and os.path.isfile(wav_path):
                 return str(wav_path)
         return None     # mp3 only; do not pretend it is a wav
@@ -348,6 +389,27 @@ def _wav_seconds(path):
         return 0.0
 
 
+def _concat_wavs(pieces, out_path):
+    """Concatenate same-format wavs; False if none readable."""
+    frames = []
+    params = None
+    for piece in pieces:
+        try:
+            with wave.open(str(piece), "rb") as wav:
+                if params is None:
+                    params = wav.getparams()
+                frames.append(wav.readframes(wav.getnframes()))
+        except Exception:
+            continue
+    if not frames or params is None:
+        return False
+    with wave.open(str(out_path), "wb") as wav:
+        wav.setparams(params)
+        for data in frames:
+            wav.writeframes(data)
+    return os.path.isfile(out_path) and os.path.getsize(out_path) > 100
+
+
 class Speaker:
     """One voice at a time. speak() is non-blocking by default; stop()
     cuts playback immediately. is_speaking / speaking_until feed the
@@ -362,6 +424,8 @@ class Speaker:
         self._speaking_until = 0.0
         self._stopped = False
         self.last_text = ""
+        self.last_error = ""        # error TYPE only, never the text
+        self.skipped_words = 0
 
     @property
     def is_speaking(self):
@@ -386,11 +450,106 @@ class Speaker:
         self._thread.start()
         return True
 
+    def _log_error(self, backend_name, error_type):
+        """Log error type only (no spoken text) for diagnosis."""
+        self.last_error = "%s:%s" % (backend_name, error_type)
+        try:
+            log_dir = os.path.join(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__))), "logs")
+            os.makedirs(log_dir, exist_ok=True)
+            with open(os.path.join(log_dir, "tts-errors.jsonl"),
+                      "a", encoding="utf-8") as fh:
+                fh.write('{"ts": %.0f, "backend": "%s", "error": "%s"}\n'
+                         % (time.time(), backend_name, error_type))
+        except Exception:
+            pass
+
+    def _synth_chunk(self, backend, chunk, wav_path):
+        """Synthesize one chunk; on failure bisect down to words and
+        skip only the word that breaks the backend, never the reply."""
+        if backend.synthesize(chunk, wav_path):
+            return True
+        words = chunk.split()
+        if len(words) <= 1:
+            self.skipped_words += 1
+            self._log_error(backend.name,
+                            backend.last_error or "synthesize_failed")
+            return False
+        mid = len(words) // 2
+        ok = False
+        pieces = []
+        for part in (" ".join(words[:mid]), " ".join(words[mid:])):
+            fd, piece = tempfile.mkstemp(suffix=".wav", prefix="va-tts-")
+            os.close(fd)
+            if self._synth_chunk(backend, part, piece):
+                pieces.append(piece)
+                ok = True
+            else:
+                try:
+                    os.unlink(piece)
+                except OSError:
+                    pass
+        if ok:
+            _concat_wavs(pieces, wav_path)
+        for piece in pieces:
+            try:
+                os.unlink(piece)
+            except OSError:
+                pass
+        return ok
+
+    def _synthesize(self, text, wav_path):
+        """Chunk + concatenate; fall back to the next real backend.
+
+        Null (silent) never counts as success unless explicitly chosen:
+        a silent pill must be reported as failure, not pretended spoken.
+        """
+        candidates = [self.backend]
+        for cls in _BACKEND_CLASSES:
+            if cls.name in (self.backend.name, "null"):
+                continue
+            alt = cls(self.config)
+            if alt.available():
+                candidates.append(alt)
+        for backend in candidates:
+            pieces = []
+            ok = True
+            for chunk in chunk_text(text):
+                fd, piece = tempfile.mkstemp(suffix=".wav",
+                                             prefix="va-tts-")
+                os.close(fd)
+                if self._synth_chunk(backend, chunk, piece):
+                    pieces.append(piece)
+                else:
+                    ok = False
+                    try:
+                        os.unlink(piece)
+                    except OSError:
+                        pass
+            if pieces and _concat_wavs(pieces, wav_path):
+                for piece in pieces:
+                    try:
+                        os.unlink(piece)
+                    except OSError:
+                        pass
+                if backend is not self.backend:
+                    self._log_error(self.backend.name,
+                                    "fell_back_to_" + backend.name)
+                return True
+            for piece in pieces:
+                try:
+                    os.unlink(piece)
+                except OSError:
+                    pass
+            self._log_error(backend.name,
+                            backend.last_error or "synthesize_failed")
+        return False
+
     def _speak_now(self, text, on_start=None):
         fd, wav_path = tempfile.mkstemp(suffix=".wav", prefix="va-tts-")
         os.close(fd)
         try:
-            if not self.backend.synthesize(text, wav_path):
+            if not self._synthesize(text, wav_path):
                 return False
             seconds = _wav_seconds(wav_path) or max(
                 1.0, 0.35 * len(text.split()))
@@ -405,8 +564,7 @@ class Speaker:
                     on_start(seconds)
                 except Exception:
                     pass
-            self._play(wav_path, seconds)
-            return True
+            return bool(self._play(wav_path, seconds))
         finally:
             with self._lock:
                 if not self._stopped:
@@ -421,15 +579,17 @@ class Speaker:
         if sys.platform == "win32":
             try:
                 import winsound
-                winsound.PlaySound(wav_path,
-                                   winsound.SND_FILENAME
-                                   | winsound.SND_ASYNC)
-                deadline = time.time() + seconds
-                while time.time() < deadline and not self._stopped:
-                    time.sleep(0.05)
-                return
-            except Exception:
-                pass
+                played = winsound.PlaySound(
+                    wav_path,
+                    winsound.SND_FILENAME | winsound.SND_ASYNC)
+                if played:
+                    deadline = time.time() + seconds
+                    while time.time() < deadline and not self._stopped:
+                        time.sleep(0.05)
+                    return True
+                self._log_error("winsound", "PlaySound_returned_false")
+            except Exception as exc:
+                self._log_error("winsound", type(exc).__name__)
         player = None
         for cand in (["aplay", "-q"], ["paplay"], ["ffplay", "-nodisp",
                                                     "-autoexit",
@@ -443,16 +603,17 @@ class Speaker:
             deadline = time.time() + seconds
             while time.time() < deadline and not self._stopped:
                 time.sleep(0.05)
-            return
+            return False
         with self._lock:
             self._proc = subprocess.Popen(
                 player + [wav_path],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=NO_WINDOW)
         try:
-            self._proc.wait(timeout=seconds + 5)
+            return self._proc.wait(timeout=seconds + 5) == 0
         except subprocess.TimeoutExpired:
             self.stop()
+            return False
 
     def stop(self):
         """«قف» — cut the current reply now."""
@@ -514,10 +675,17 @@ def last_spoken_text():
     return _default_speaker.last_text if _default_speaker else ""
 
 
+def last_error():
+    """Last TTS error as backend:type (never the spoken text)."""
+    return _default_speaker.last_error if _default_speaker else ""
+
+
 def synthesize_to_wav(text, path, backend=None, config=None):
     """Synthesize to a wav file for verification; path or None."""
-    backend = backend or choose_backend(config)
-    return backend.synthesize(truncate_for_speech(text), str(path))
+    speaker = Speaker(backend=backend, config=config)
+    if speaker._synthesize(truncate_for_speech(text), str(path)):
+        return str(path)
+    return None
 
 
 # ---------------------------------------------------------------------------
