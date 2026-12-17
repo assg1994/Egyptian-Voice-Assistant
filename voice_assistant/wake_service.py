@@ -1,0 +1,875 @@
+"""Always-listening wake service: say «يا مساعد», no terminal, no click.
+
+How it works (all local, free, no account):
+  microphone -> energy VAD (numpy, near-zero idle CPU) -> only real speech
+  segments are transcribed by a warm faster-whisper large-v3-turbo on the
+  GPU (CPU fallback) -> wake-phrase match («يا مساعد» + STT-confusion
+  aliases) -> ambient cloud glow + command capture -> plan -> Arabic
+  confirmation dialog and/or voice «تمام» -> execute.  Red actions never
+  execute.  «قف» cancels.  A tray icon shows listening/paused and offers
+  Pause/Resume/Quit; Ctrl+Alt+Q also quits.
+
+Privacy: audio lives in a rolling in-memory buffer only.  Nothing is saved
+or sent anywhere; the log records event kinds, not transcripts.
+
+Run hidden on Windows:
+    pythonw -m voice_assistant.wake_service
+Simulate with WAV files (dry-run, nothing executes):
+    python -m voice_assistant.wake_service --simulate a.wav b.wav
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .core import KILL, ROOT, Plan, log as action_log, make_plan
+from .wake import WakeWordDetector, detect_wake_word, normalize_text
+
+SAMPLE_RATE = 16000
+FRAME_MS = 30
+FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000
+DEFAULT_MIC = "Microphone Array (Realtek(R) Audio)"
+WAKE_PROMPT = ("كلام بالعامية المصرية: يا مساعد، افتح جوجل، دور على سعر "
+               "الدولار النهارده، تمام، ايوه، لأ، قف، شكراً يا ريس.")
+CONFIRM_YES = {"تمام", "ايوه", "ايوة", "اه", "yes", "tamam", "اوك", "موافق", "نفذ"}
+CONFIRM_NO = {"لا", "لأ", "الغي", "إلغاء", "الغاء", "قف", "stop", "no", "بلاش"}
+STOP_WORDS = {"قف", "stop", "الغي", "إلغاء"}
+
+
+def _load_cfg() -> dict:
+    try:
+        return json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+# ---------------------------------------------------------------- VAD ----
+@dataclass
+class Segment:
+    audio: object                 # np.float32 mono 16 kHz
+    started_at: float             # stream clock seconds
+    ended_at: float
+    peak_dbfs: float = -99.0
+
+
+class EnergyVAD:
+    """Adaptive energy voice-activity detector over 30 ms frames.
+
+    Idle cost is a few numpy ops per frame.  A segment is emitted after
+    `silence_ms` of quiet following speech, with pre-roll so the first
+    syllable of «يا مساعد» is never clipped.
+    """
+
+    def __init__(self, silence_ms: int = 700, min_speech_ms: int = 350,
+                 max_segment_s: float = 12.0, pre_roll_ms: int = 300,
+                 abs_threshold_dbfs: float = -48.0, margin_db: float = 11.0):
+        self.silence_frames = max(1, silence_ms // FRAME_MS)
+        self.min_speech_frames = max(1, min_speech_ms // FRAME_MS)
+        self.max_frames = int(max_segment_s * 1000 // FRAME_MS)
+        self.pre_roll_frames = max(0, pre_roll_ms // FRAME_MS)
+        self.abs_threshold = abs_threshold_dbfs
+        self.margin = margin_db
+        self.noise_floor_db = -70.0
+        self._pre: list = []
+        self._buf: list = []
+        self._speech_frames = 0
+        self._silence_run = 0
+        self._in_speech = False
+        self._clock = 0.0
+        self._seg_start = 0.0
+
+    @staticmethod
+    def _dbfs(frame) -> float:
+        import numpy as np
+        rms = float(np.sqrt(np.mean(np.square(frame, dtype=np.float64))))
+        return -99.0 if rms <= 1e-9 else 20.0 * float(np.log10(rms))
+
+    def feed(self, frame) -> Segment | None:
+        """Feed one 30 ms float32 frame; return a finished segment or None."""
+        import numpy as np
+        frame = np.asarray(frame, dtype=np.float32).reshape(-1)
+        self._clock += FRAME_MS / 1000.0
+        level = self._dbfs(frame)
+        threshold = max(self.abs_threshold, self.noise_floor_db + self.margin)
+        is_speech = level > threshold
+        if not is_speech and not self._in_speech:
+            # Track the room noise floor slowly, only while quiet.
+            self.noise_floor_db = 0.97 * self.noise_floor_db + 0.03 * level
+            self._pre.append(frame)
+            del self._pre[: max(0, len(self._pre) - self.pre_roll_frames)]
+            return None
+        if not self._in_speech:
+            self._in_speech = True
+            self._seg_start = self._clock - len(self._pre) * FRAME_MS / 1000.0
+            self._buf = list(self._pre)
+            self._pre = []
+            self._speech_frames = 0
+            self._silence_run = 0
+        self._buf.append(frame)
+        if is_speech:
+            self._speech_frames += 1
+            self._silence_run = 0
+        else:
+            self._silence_run += 1
+        done = (self._silence_run >= self.silence_frames
+                or len(self._buf) >= self.max_frames)
+        if not done:
+            return None
+        return self._finish()
+
+    def flush(self) -> Segment | None:
+        return self._finish() if self._in_speech else None
+
+    def _finish(self) -> Segment | None:
+        import numpy as np
+        buf, speech = self._buf, self._speech_frames
+        self._buf, self._pre = [], []
+        self._in_speech = False
+        self._speech_frames = self._silence_run = 0
+        if speech < self.min_speech_frames or not buf:
+            return None
+        audio = np.concatenate(buf).astype(np.float32)
+        peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+        return Segment(audio=audio, started_at=self._seg_start,
+                       ended_at=self._clock,
+                       peak_dbfs=-99.0 if peak <= 0 else 20 * float(np.log10(peak)))
+
+
+# ------------------------------------------------------------- STT warm ----
+class WarmTranscriber:
+    """faster-whisper kept loaded so wake latency is transcribe-only."""
+
+    def __init__(self, model_name: str):
+        # Model is cached locally; never phone home at service start.
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        from faster_whisper import WhisperModel
+        self.model_name = model_name
+        self.device = "cpu/int8"
+        try:
+            import ctranslate2
+            if ctranslate2.get_cuda_device_count() > 0:
+                self.model = WhisperModel(model_name, device="cuda",
+                                          compute_type="float16")
+                self.device = "cuda/float16"
+                self._warm_up()
+                return
+        except Exception:
+            pass
+        self.model = WhisperModel(model_name, device="cpu", compute_type="int8")
+        self._warm_up()
+
+    def _warm_up(self) -> None:
+        """First CUDA transcribe costs ~3 s; pay it at startup, not on wake."""
+        try:
+            import numpy as np
+            t = np.arange(16000) / 16000
+            tone = (0.05 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+            list(self.model.transcribe(tone, language="ar", beam_size=1)[0])
+        except Exception:
+            pass
+
+    def transcribe(self, audio) -> str:
+        segments, _info = self.model.transcribe(
+            audio, language="ar", initial_prompt=WAKE_PROMPT,
+            vad_filter=True, beam_size=1)
+        return " ".join(s.text.strip() for s in segments).strip()
+
+
+# ---------------------------------------------------------------- glow ----
+class GlowController:
+    """Owns one overlay subprocess; state via file; never leaves it stuck."""
+
+    def __init__(self, enabled: bool = True):
+        self.enabled = enabled and sys.platform == "win32"
+        self.proc: subprocess.Popen | None = None
+        self.state_file = ROOT / "logs" / "wake-overlay-state.txt"
+
+    def _write(self, state: str) -> None:
+        try:
+            self.state_file.parent.mkdir(exist_ok=True)
+            self.state_file.write_text(state, encoding="utf-8")
+        except Exception:
+            pass
+
+    def show(self, state: str = "listening") -> None:
+        if not self.enabled:
+            return
+        self._write(state)
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        exe = str(pythonw) if pythonw.exists() else sys.executable
+        try:
+            self.proc = subprocess.Popen(
+                [exe, "-m", "voice_assistant.overlay", "--state", state,
+                 "--state-file", str(self.state_file), "--seconds", "60",
+                 "--parent-pid", str(os.getpid()), "--thickness", "150"],
+                cwd=str(ROOT), stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:
+            self.proc = None
+
+    def set_state(self, state: str) -> None:
+        if self.enabled:
+            self._write(state)
+
+    def hide(self) -> None:
+        if not self.enabled:
+            return
+        self._write("done")
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
+
+        def _reap():
+            try:
+                proc.wait(timeout=2.5)
+            except Exception:
+                try:
+                    self._write("off")
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+        threading.Thread(target=_reap, daemon=True).start()
+
+
+# -------------------------------------------------------- confirm dialog ----
+class ConfirmDialog:
+    """Arabic RTL WinForms dialog (تمام / إلغاء), no terminal involved."""
+
+    def __init__(self):
+        self.proc: subprocess.Popen | None = None
+
+    def open(self, title: str, text: str, timeout_s: int = 15) -> None:
+        script = ROOT / "scripts" / "confirm-dialog.ps1"
+        env = dict(os.environ, VA_CONFIRM_TITLE=title, VA_CONFIRM_TEXT=text,
+                   VA_CONFIRM_TIMEOUT=str(timeout_s))
+        self.proc = subprocess.Popen(
+            ["powershell", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
+             "-WindowStyle", "Hidden", "-File", str(script)],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+    def poll(self) -> bool | None:
+        """True = تمام clicked, False = إلغاء/timeout, None = still open."""
+        if self.proc is None:
+            return False
+        code = self.proc.poll()
+        if code is None:
+            return None
+        return code == 0
+
+    def close(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+        self.proc = None
+
+
+def describe_plan_ar(plan: Plan) -> str:
+    parts = []
+    for a in plan.actions:
+        if a.kind == "search":
+            parts.append(f"هبحث في جوجل عن: {a.value}")
+        elif a.kind == "open_url":
+            parts.append(f"هفتح: {a.target}")
+        elif a.kind == "screenshot":
+            parts.append("هاخد صورة للشاشة")
+        elif a.kind == "answer":
+            parts.append(a.value or a.target)
+        elif a.kind == "note":
+            parts.append(f"سمعتك بتقول: {a.value}")
+        else:
+            parts.append(f"{a.kind}: {a.target or a.value}")
+    return "\n".join(parts) or "مفيش إجراء واضح."
+
+
+def parse_confirm(text: str) -> bool | None:
+    words = set(normalize_text(text).split())
+    if words & {normalize_text(w) for w in CONFIRM_NO}:
+        return False
+    if words & {normalize_text(w) for w in CONFIRM_YES}:
+        return True
+    return None
+
+
+# -------------------------------------------------------------- service ----
+@dataclass
+class WakeService:
+    cfg: dict = field(default_factory=_load_cfg)
+    transcriber: object = None          # WarmTranscriber or fake in tests
+    glow: GlowController = field(default_factory=GlowController)
+    dialog_factory: object = ConfirmDialog
+    executor_factory: object = None     # callable -> executor with run/close
+    dry_run: bool = False
+    auto_confirm: bool | None = None    # simulation only
+    command_timeout_s: float = 8.0
+    confirm_timeout_s: float = 15.0
+    events: list = field(default_factory=list)
+    paused: bool = False
+    _awaiting_command_until: float = 0.0
+    _last_activation: float = 0.0
+
+    def __post_init__(self):
+        self.detector = WakeWordDetector.from_config(self.cfg)
+
+    # -- helpers ------------------------------------------------------
+    def _event(self, kind: str, **kw) -> dict:
+        ev = {"ts": round(time.time(), 3), "event": kind, **kw}
+        self.events.append(ev)
+        try:
+            action_log({"wake_service": ev})
+        except Exception:
+            pass
+        return ev
+
+    def _executor(self):
+        if self.executor_factory is not None:
+            return self.executor_factory()
+        if self.dry_run:
+            from .executor import DesktopExecutor
+            return DesktopExecutor(dry_run=True)
+        from .executor import BrowserExecutor
+        return BrowserExecutor(headless=False)
+
+    # -- main segment handling ---------------------------------------
+    def handle_segment(self, segment: Segment,
+                       next_segment=None) -> list:
+        """Process one speech segment.
+
+        `next_segment(timeout_s)` optionally supplies the following spoken
+        segment (command after a bare wake phrase, or a voice تمام/لأ).
+        Returns the events produced.
+        """
+        start = len(self.events)
+        if self.paused or KILL.exists():
+            return []
+        t0 = time.time()
+        awaiting = time.time() < self._awaiting_command_until
+        # Wake phrase lives at the start: for long room/TV speech, check
+        # only the first 5 s and transcribe the full segment solely when
+        # it actually woke us (or we are already awaiting a command).
+        head = segment.audio
+        long_segment = len(segment.audio) > int(5.5 * SAMPLE_RATE)
+        if long_segment and not awaiting:
+            head = segment.audio[: int(5 * SAMPLE_RATE)]
+        text = self.transcriber.transcribe(head)
+        stt_s = round(time.time() - t0, 3)
+        if not text:
+            return []
+        words = set(normalize_text(text).split())
+        if words & {normalize_text(w) for w in STOP_WORDS} and \
+                len(words) <= 3:
+            self.glow.hide()
+            self._awaiting_command_until = 0.0
+            self._event("stop_word", stt_s=stt_s)
+            return self.events[start:]
+
+        wake = detect_wake_word(text, self.detector.phrase,
+                                self.detector.aliases)
+        if wake.detected and long_segment and not awaiting:
+            text = self.transcriber.transcribe(segment.audio)
+            wake = detect_wake_word(text, self.detector.phrase,
+                                    self.detector.aliases)
+        if not wake.detected and not awaiting:
+            self._event("speech_no_wake", stt_s=stt_s)
+            return self.events[start:]
+
+        command = wake.command if wake.detected else normalize_text(text)
+        self._event("wake", stt_s=stt_s, alias=wake.matched_alias,
+                    bare=not bool(command))
+        self.glow.show("listening")
+        if not command:
+            # Bare «يا مساعد»: glow is on, listen for the command itself.
+            self._awaiting_command_until = time.time() + self.command_timeout_s
+            if next_segment is None:
+                return self.events[start:]
+            seg = next_segment(self.command_timeout_s)
+            self._awaiting_command_until = 0.0
+            if seg is None:
+                self.glow.hide()
+                self._event("command_timeout")
+                return self.events[start:]
+            text2 = self.transcriber.transcribe(seg.audio)
+            wake2 = detect_wake_word(text2, self.detector.phrase,
+                                     self.detector.aliases)
+            command = wake2.command if wake2.detected else normalize_text(text2)
+            if not command or parse_confirm(command) is False:
+                self.glow.hide()
+                self._event("command_cancelled")
+                return self.events[start:]
+        self._run_command(command, next_segment)
+        return self.events[start:]
+
+    def _run_command(self, command: str, next_segment) -> None:
+        self.glow.set_state("thinking")
+        plan = make_plan(command, self.cfg)
+        kinds = [f"{a.kind}/{a.risk}" for a in plan.actions]
+        self._event("plan", actions=kinds)
+        try:
+            for action in plan.actions:
+                if KILL.exists():
+                    self._event("kill_switch")
+                    break
+                if action.risk == "red":
+                    self._event("red_blocked", action_kind=action.kind)
+                    self._notify("ده لازم يتعمل يدوي",
+                                 "الإجراء ده (إرسال/حذف/دفع/كلمة سر) "
+                                 "مش بيتنفذ تلقائي أبداً.")
+                    continue
+                if action.kind == "answer":
+                    # Simple Q&A (dollar price, time, math...): answer
+                    # directly by voice, never open a browser.  The
+                    # planner/TTS owner produces kind="answer" with the
+                    # spoken text in value; here we just speak/show it.
+                    self._event("answer")
+                    self._speak(action.value or action.target)
+                    continue
+                if action.kind == "note":
+                    self._event("note")
+                    self._notify("سمعتك", describe_plan_ar(plan))
+                    continue
+                if action.risk == "yellow":
+                    if not self._confirm(plan, next_segment):
+                        self._event("cancelled", action_kind=action.kind)
+                        continue
+                executor = self._executor()
+                try:
+                    result = executor.run(action)
+                finally:
+                    if hasattr(executor, "close"):
+                        executor.close()
+                self._event("executed", action_kind=action.kind,
+                            ok=bool(result.get("ok")))
+        finally:
+            self.glow.hide()
+
+    def _speak(self, text: str) -> None:
+        """Speak an answer if a TTS module is present, else show it.
+
+        Interface for the direct-answer/TTS work: provide
+        voice_assistant.tts.speak(text) and answers become spoken with
+        no other change here.  Until then the answer is shown in the
+        Arabic dialog -- still no browser, no terminal.
+        """
+        if not text:
+            return
+        try:
+            from . import tts
+            chosen = tts.tts_status(self.cfg).get("chosen")
+            if chosen and chosen != "null":
+                # Block so our own voice is not re-heard as a command;
+                # queued segments are dropped after each activation.
+                tts.speak(text, block=True, config=self.cfg)
+                return
+        except Exception:
+            pass
+        self._notify("الإجابة", text)
+
+    def _notify(self, title: str, text: str) -> None:
+        if self.dry_run or sys.platform != "win32":
+            return
+        dialog = self.dialog_factory()
+        try:
+            dialog.open(title, text, timeout_s=8)
+            deadline = time.time() + 8
+            while dialog.poll() is None and time.time() < deadline:
+                time.sleep(0.1)
+        finally:
+            dialog.close()
+
+    def _confirm(self, plan: Plan, next_segment) -> bool:
+        if self.auto_confirm is not None:
+            return self.auto_confirm
+        if self.dry_run or sys.platform != "win32":
+            return False
+        dialog = self.dialog_factory()
+        dialog.open("تمام أنفذ؟", describe_plan_ar(plan),
+                    timeout_s=int(self.confirm_timeout_s))
+        deadline = time.time() + self.confirm_timeout_s
+        try:
+            while time.time() < deadline:
+                answer = dialog.poll()
+                if answer is not None:
+                    return answer
+                if next_segment is not None:
+                    seg = next_segment(0.4)
+                    if seg is not None:
+                        heard = self.transcriber.transcribe(seg.audio)
+                        parsed = parse_confirm(heard)
+                        if parsed is not None:
+                            self._event("voice_confirm", yes=parsed)
+                            return parsed
+                else:
+                    time.sleep(0.1)
+            return False
+        finally:
+            dialog.close()
+
+
+# ------------------------------------------------------------ mic input ----
+class MicSource:
+    """ffmpeg DirectShow pipe: proven device, no extra Python deps."""
+
+    def __init__(self, device: str = DEFAULT_MIC):
+        self.device = device
+        self.proc: subprocess.Popen | None = None
+
+    def start(self) -> None:
+        ffmpeg = "ffmpeg"
+        known = Path(os.environ.get("USERPROFILE", "")) / \
+            "AppData/Local/Microsoft/WinGet/Links/ffmpeg.exe"
+        if known.exists():
+            ffmpeg = str(known)
+        self.proc = subprocess.Popen(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+             "-fflags", "nobuffer", "-f", "dshow",
+             "-i", f"audio={self.device}", "-vn", "-ac", "1",
+             "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"],
+            stdout=subprocess.PIPE, stderr=self._stderr(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+    @staticmethod
+    def _stderr():
+        try:
+            path = ROOT / "logs" / "ffmpeg-mic.log"
+            path.parent.mkdir(exist_ok=True)
+            return open(path, "ab")
+        except Exception:
+            return subprocess.DEVNULL
+
+    def frames(self):
+        import numpy as np
+        need = FRAME_SAMPLES * 2
+        while self.proc is not None and self.proc.poll() is None:
+            raw = self.proc.stdout.read(need)
+            if not raw or len(raw) < need:
+                break
+            yield np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            self.proc = None
+
+
+def decode_wav_frames(path: str):
+    """Decode any audio file to 16 kHz mono float32 frames via ffmpeg."""
+    import numpy as np
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", path, "-f", "f32le", "-ac", "1",
+         "-ar", str(SAMPLE_RATE), "-"], capture_output=True, check=True).stdout
+    audio = np.frombuffer(raw, dtype=np.float32)
+    for i in range(0, len(audio) - FRAME_SAMPLES + 1, FRAME_SAMPLES):
+        yield audio[i:i + FRAME_SAMPLES]
+
+
+def simulate(paths: list, service: WakeService) -> list:
+    """Stream WAV files through VAD -> wake -> plan (dry-run in tests)."""
+    import numpy as np
+    vad = EnergyVAD()
+    segments: queue.Queue = queue.Queue()
+
+    def collect(frame):
+        seg = vad.feed(frame)
+        if seg is not None:
+            segments.put(seg)
+
+    silence = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+    for path in paths:
+        for frame in decode_wav_frames(path):
+            collect(frame)
+        for _ in range(40):            # 1.2 s gap between files
+            collect(silence)
+    tail = vad.flush()
+    if tail is not None:
+        segments.put(tail)
+
+    def next_segment(timeout_s: float):
+        try:
+            return segments.get(timeout=max(0.0, timeout_s))
+        except queue.Empty:
+            return None
+
+    while not segments.empty():
+        service.handle_segment(segments.get(), next_segment=next_segment)
+    return service.events
+
+
+# ----------------------------------------------------------------- tray ----
+def run_service(service: WakeService, mic_device: str) -> int:
+    """Real always-listening loop with tray icon (Windows)."""
+    segments: queue.Queue = queue.Queue(maxsize=8)
+    mic = MicSource(mic_device)
+    stop_flag = threading.Event()
+
+    def reader():
+        vad = EnergyVAD()
+        while not stop_flag.is_set():
+            if service.paused:
+                time.sleep(0.2)
+                continue
+            try:
+                mic.start()
+                for frame in mic.frames():
+                    if stop_flag.is_set() or service.paused:
+                        break
+                    seg = vad.feed(frame)
+                    if seg is not None:
+                        try:
+                            segments.put_nowait(seg)
+                        except queue.Full:
+                            pass
+            except Exception as exc:
+                service._event("mic_error", error=str(exc)[:200])
+                time.sleep(2.0)        # mic busy/unplugged: retry quietly
+            finally:
+                mic.stop()
+            if not stop_flag.is_set() and not service.paused:
+                service._event("mic_stream_ended")
+                time.sleep(1.0)
+
+    def next_segment(timeout_s: float):
+        try:
+            return segments.get(timeout=max(0.0, timeout_s))
+        except queue.Empty:
+            return None
+
+    tray = TrayIcon(service, stop_flag) if sys.platform == "win32" else None
+    if tray is not None:
+        tray.start()
+    threading.Thread(target=reader, daemon=True).start()
+    service._event("service_started", device=mic_device)
+    try:
+        while not stop_flag.is_set():
+            if KILL.exists():
+                service._event("kill_switch_stop")
+                break
+            seg = next_segment(0.5)
+            if seg is None:
+                continue
+            service.handle_segment(seg, next_segment=next_segment)
+            # Drop anything queued while we were busy (TV, echoes).
+            while not segments.empty():
+                try:
+                    segments.get_nowait()
+                except queue.Empty:
+                    break
+    finally:
+        stop_flag.set()
+        mic.stop()
+        service.glow.hide()
+        if tray is not None:
+            tray.stop()
+        service._event("service_stopped")
+    return 0
+
+
+class TrayIcon:
+    """Minimal ctypes tray icon: Pause/Resume/Quit, no pystray needed."""
+
+    WM_TRAY = 0x0400 + 1
+    WM_COMMAND = 0x0111
+    WM_HOTKEY = 0x0312
+    ID_PAUSE, ID_QUIT = 1001, 1002
+
+    def __init__(self, service: WakeService, stop_flag: threading.Event):
+        self.service = service
+        self.stop_flag = stop_flag
+        self.hwnd = None
+        self.thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        if self.hwnd:
+            import ctypes
+            ctypes.windll.user32.PostMessageW(self.hwnd, 0x0012, 0, 0)  # WM_QUIT
+
+    def _tooltip(self) -> str:
+        return ("Voice Assistant - paused"
+                if self.service.paused else
+                "Voice Assistant - listening: say the wake phrase")
+
+    def _loop(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+        user32, shell32, kernel32 = (ctypes.windll.user32,
+                                     ctypes.windll.shell32,
+                                     ctypes.windll.kernel32)
+        # Explicit 64-bit prototypes: without them ctypes truncates
+        # WPARAM/LPARAM and the callback overflows (seen on the LOQ).
+        user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                          wintypes.WPARAM, wintypes.LPARAM]
+        user32.DefWindowProcW.restype = ctypes.c_ssize_t
+        user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR,
+                                           wintypes.LPCWSTR, wintypes.DWORD,
+                                           ctypes.c_int, ctypes.c_int,
+                                           ctypes.c_int, ctypes.c_int,
+                                           wintypes.HWND, wintypes.HMENU,
+                                           wintypes.HINSTANCE, wintypes.LPVOID]
+        user32.CreateWindowExW.restype = wintypes.HWND
+        user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG),
+                                       wintypes.HWND, wintypes.UINT,
+                                       wintypes.UINT]
+        user32.TrackPopupMenu.argtypes = [wintypes.HMENU, wintypes.UINT,
+                                          ctypes.c_int, ctypes.c_int,
+                                          ctypes.c_int, wintypes.HWND,
+                                          wintypes.LPVOID]
+
+        class NOTIFYICONDATA(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("hWnd", wintypes.HWND),
+                        ("uID", wintypes.UINT), ("uFlags", wintypes.UINT),
+                        ("uCallbackMessage", wintypes.UINT),
+                        ("hIcon", wintypes.HICON),
+                        ("szTip", wintypes.WCHAR * 128),
+                        ("dwState", wintypes.DWORD),
+                        ("dwStateMask", wintypes.DWORD),
+                        ("szInfo", wintypes.WCHAR * 256),
+                        ("uTimeout", wintypes.UINT),
+                        ("szInfoTitle", wintypes.WCHAR * 64),
+                        ("dwInfoFlags", wintypes.DWORD)]
+
+        WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND,
+                                     wintypes.UINT, wintypes.WPARAM,
+                                     wintypes.LPARAM)
+
+        class WNDCLASS(ctypes.Structure):
+            _fields_ = [("style", wintypes.UINT), ("lpfnWndProc", WNDPROC),
+                        ("cbClsExtra", ctypes.c_int),
+                        ("cbWndExtra", ctypes.c_int),
+                        ("hInstance", wintypes.HINSTANCE),
+                        ("hIcon", wintypes.HICON), ("hCursor", wintypes.HANDLE),
+                        ("hbrBackground", wintypes.HANDLE),
+                        ("lpszMenuName", wintypes.LPCWSTR),
+                        ("lpszClassName", wintypes.LPCWSTR)]
+
+        def set_icon(tooltip: str) -> None:
+            nid.szTip = tooltip[:127]
+            shell32.Shell_NotifyIconW(1, ctypes.byref(nid))  # NIM_MODIFY
+
+        def wnd_proc(hwnd, msg, wparam, lparam):
+            if msg == self.WM_TRAY and lparam in (0x0205, 0x0202):  # R/L up
+                menu = user32.CreatePopupMenu()
+                label = ("Resume listening" if self.service.paused
+                         else "Pause listening")
+                user32.AppendMenuW(menu, 0, self.ID_PAUSE, label)
+                user32.AppendMenuW(menu, 0x0800, 0, None)  # separator
+                user32.AppendMenuW(menu, 0, self.ID_QUIT, "Quit")
+                pt = wintypes.POINT()
+                user32.GetCursorPos(ctypes.byref(pt))
+                user32.SetForegroundWindow(hwnd)
+                user32.TrackPopupMenu(menu, 0x0002, pt.x, pt.y, 0, hwnd, None)
+                user32.DestroyMenu(menu)
+                return 0
+            if msg == self.WM_COMMAND:
+                if wparam == self.ID_PAUSE:
+                    self.service.paused = not self.service.paused
+                    self.service._event("paused" if self.service.paused
+                                        else "resumed")
+                    set_icon(self._tooltip())
+                elif wparam == self.ID_QUIT:
+                    self.stop_flag.set()
+                    user32.PostQuitMessage(0)
+                return 0
+            if msg == self.WM_HOTKEY:
+                self.stop_flag.set()
+                user32.PostQuitMessage(0)
+                return 0
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        self._proc_ref = WNDPROC(wnd_proc)   # keep alive
+        hinstance = kernel32.GetModuleHandleW(None)
+        wc = WNDCLASS(0, self._proc_ref, 0, 0, hinstance, None, None, None,
+                      None, "EgyptianVoiceAssistantTray")
+        user32.RegisterClassW(ctypes.byref(wc))
+        self.hwnd = user32.CreateWindowExW(
+            0, "EgyptianVoiceAssistantTray", "Voice Assistant", 0,
+            0, 0, 0, 0, None, None, hinstance, None)
+        icon = user32.LoadIconW(None, ctypes.cast(32512, wintypes.LPCWSTR))
+        nid = NOTIFYICONDATA()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATA)
+        nid.hWnd = self.hwnd
+        nid.uID = 1
+        nid.uFlags = 0x0001 | 0x0002 | 0x0004  # message | icon | tip
+        nid.uCallbackMessage = self.WM_TRAY
+        nid.hIcon = icon
+        nid.szTip = self._tooltip()
+        shell32.Shell_NotifyIconW(0, ctypes.byref(nid))  # NIM_ADD
+        # Ctrl+Alt+Q = quit (kill switch).
+        user32.RegisterHotKey(self.hwnd, 1, 0x0002 | 0x0001, 0x51)
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        shell32.Shell_NotifyIconW(2, ctypes.byref(nid))  # NIM_DELETE
+
+
+def _single_instance() -> bool:
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    handle = ctypes.windll.kernel32.CreateMutexW(
+        None, False, "EgyptianVoiceAssistantWakeService")
+    return ctypes.windll.kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Always-listening wake service")
+    parser.add_argument("--mic", default=None,
+                        help="microphone device (default: config mic_device)")
+    parser.add_argument("--simulate", nargs="+", metavar="WAV",
+                        help="stream WAV files through the pipeline (dry-run)")
+    parser.add_argument("--auto-confirm", choices=["yes", "no"],
+                        help="simulation only: answer to yellow confirm")
+    args = parser.parse_args(argv)
+    cfg = _load_cfg()
+    model = cfg.get("whisper_model",
+                    "mobiuslabsgmbh/faster-whisper-large-v3-turbo")
+    t0 = time.time()
+    transcriber = WarmTranscriber(model)
+    load_s = round(time.time() - t0, 2)
+    if args.simulate:
+        service = WakeService(
+            cfg=cfg, transcriber=transcriber, dry_run=True,
+            glow=GlowController(enabled=False),
+            auto_confirm=(args.auto_confirm == "yes")
+            if args.auto_confirm else None)
+        events = simulate(args.simulate, service)
+        print(json.dumps({"model": model, "device": transcriber.device,
+                          "load_s": load_s, "events": events},
+                         ensure_ascii=False, indent=2))
+        return 0
+    if not _single_instance():
+        return 0                      # already running: stay silent
+    service = WakeService(cfg=cfg, transcriber=transcriber)
+    service._event("model_loaded", device=transcriber.device, load_s=load_s)
+    return run_service(service, args.mic or cfg.get("mic_device")
+                       or DEFAULT_MIC)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
