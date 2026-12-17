@@ -652,8 +652,12 @@ class WakeService:
             if not self._confirm(plan, next_segment):
                 self._event("cancelled", action_kind=action.kind)
                 return
-        if op == "send" and self._last_dictation.get("window"):
-            spec = {**spec, "window": self._last_dictation["window"]}
+        if op == "send" and self._last_dictation:
+            # Verify against the exact dictated text so Ahmed's own
+            # unsent draft is never sent under a false claim.
+            spec = {**spec,
+                    "window": self._last_dictation.get("window", ""),
+                    "text": self._last_dictation.get("text", "")}
         self.glow.set_state("executing")
         phase = {"describe": "thinking", "dictate": "executing",
                  "send": "executing", "click": "executing"}.get(
@@ -663,12 +667,13 @@ class WakeService:
             result = {"ok": True, "spoken_ar": "دي تجربة، منفذتش حاجة"}
         else:
             result = execute_screen(spec)
-        self._event("screen", op=op, ok=bool(result.get("ok")))
+        self._event("screen", op=op, ok=bool(result.get("ok")),
+                    detail=str(result.get("detail", ""))[:120])
         if op == "dictate" and result.get("ok"):
             self._last_dictation = {
                 "ts": time.time(), "text": spec.get("text", ""),
                 "window": spec.get("window", "")}
-        if op == "send" and result.get("ok"):
+        if op in ("send", "dictate_send") and result.get("ok"):
             self._last_dictation = {}
         self._speak_result(result.get("spoken_ar", ""),
                            bool(result.get("ok")))

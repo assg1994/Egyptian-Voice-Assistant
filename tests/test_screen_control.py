@@ -105,7 +105,7 @@ def test_dictate_send_one_command():
     calls = []
     def fake(action, spec):
         calls.append(action)
-        return {"ok": True, "verified": True}
+        return {"ok": True, "verified": True, "verified_cleared": True}
     r = execute_screen({"op": "dictate_send", "text": "صباح الخير",
                         "target_word": "ميوز", "window": "Muse"},
                        runner=fake)
@@ -149,7 +149,8 @@ def test_execute_with_fake_runner():
         if action == "type":
             return {"ok": True, "verified": True, "detail": "pasted"}
         if action == "send":
-            return {"ok": True, "detail": "invoked: Send"}
+            return {"ok": True, "verified_cleared": True,
+                    "detail": "sent via invoke-send, composer cleared"}
         return {"ok": True}
 
     r = execute_screen({"op": "dictate", "text": "سلام",
@@ -180,3 +181,73 @@ if __name__ == "__main__":
             fn()
             print("PASS", name)
     print("ALL SCREEN CONTROL TESTS PASSED")
+
+
+def test_no_false_success():
+    # Live bug 2026-12-17: claimed «بعتها لميوز», nothing typed/sent.
+    # Unverified type is failure and must not proceed to send.
+    r = execute_screen({"op": "dictate", "text": "سلام",
+                        "target_word": "ميوز", "window": "Muse"},
+                       runner=lambda a, s: {"ok": True, "verified": False,
+                                            "detail": "type not verified"})
+    assert not r["ok"]
+    # Send that did not clear the composer is failure, text left.
+    r = execute_screen({"op": "send", "text": "سلام", "window": "Muse"},
+                       runner=lambda a, s: {
+                           "ok": False, "verified_cleared": False,
+                           "detail": "send not verified"})
+    assert not r["ok"] and "لسه في الخانة" in r["spoken_ar"]
+    # Helper claiming ok without verification is still failure.
+    r = execute_screen({"op": "send", "text": "سلام", "window": "Muse"},
+                       runner=lambda a, s: {"ok": True,
+                                            "detail": "pressed Enter"})
+    assert not r["ok"]
+    # Ahmed's own draft in composer: honest, never overwritten/sent.
+    r = execute_screen({"op": "dictate", "text": "سلام",
+                        "target_word": "ميوز", "window": "Muse"},
+                       runner=lambda a, s: {"ok": False,
+                                            "detail": "composer not empty"})
+    assert not r["ok"] and "مكتوب أصلًا" in r["spoken_ar"]
+    r = execute_screen({"op": "send", "text": "سلام", "window": "Muse"},
+                       runner=lambda a, s: {"ok": False,
+                                            "detail": "composer mismatch"})
+    assert not r["ok"] and "مبعتش" in r["spoken_ar"]
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(dict(globals()).items()):
+        if name.startswith("test_"):
+            fn()
+            print("PASS", name)
+    print("ALL SCREEN CONTROL TESTS PASSED")
+
+
+def test_no_false_success():
+    # Live bug 2026-12-17: claimed «بعتها لميوز», nothing typed/sent.
+    # Unverified type is failure and must not proceed to send.
+    r = execute_screen({"op": "dictate", "text": "سلام",
+                        "target_word": "ميوز", "window": "Muse"},
+                       runner=lambda a, s: {"ok": True, "verified": False,
+                                            "detail": "type not verified"})
+    assert not r["ok"]
+    # Send that did not clear the composer is failure, text left.
+    r = execute_screen({"op": "send", "text": "سلام", "window": "Muse"},
+                       runner=lambda a, s: {
+                           "ok": False, "verified_cleared": False,
+                           "detail": "send not verified"})
+    assert not r["ok"] and "لسه في الخانة" in r["spoken_ar"]
+    # Helper claiming ok without verification is still failure.
+    r = execute_screen({"op": "send", "text": "سلام", "window": "Muse"},
+                       runner=lambda a, s: {"ok": True,
+                                            "detail": "pressed Enter"})
+    assert not r["ok"]
+    # Ahmed's own draft in composer: honest, never overwritten/sent.
+    r = execute_screen({"op": "dictate", "text": "سلام",
+                        "target_word": "ميوز", "window": "Muse"},
+                       runner=lambda a, s: {"ok": False,
+                                            "detail": "composer not empty"})
+    assert not r["ok"] and "مكتوب أصلًا" in r["spoken_ar"]
+    r = execute_screen({"op": "send", "text": "سلام", "window": "Muse"},
+                       runner=lambda a, s: {"ok": False,
+                                            "detail": "composer mismatch"})
+    assert not r["ok"] and "مبعتش" in r["spoken_ar"]

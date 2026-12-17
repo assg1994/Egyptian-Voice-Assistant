@@ -26,6 +26,8 @@ if (-not ("VaScreen.Native" -as [type])) {
 [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
 [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.IntPtr extra);
 [DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr hWnd, int cmd);
+[DllImport("user32.dll")] public static extern bool IsZoomed(System.IntPtr hWnd);
+[DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr hWnd);
 public delegate bool EnumProc(System.IntPtr hWnd, System.IntPtr lParam);
 [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, System.IntPtr lParam);
 "@
@@ -68,6 +70,11 @@ function Find-Window([string]$needle) {
 }
 function Focus-Window($w) {
   if ($null -eq $w) { return $false }
+  $h = [IntPtr]$w.hwnd
+  # Ahmed live bug 2026-12-17: Muse was fullscreen/maximized and
+  # ShowWindow(SW_RESTORE=9) shrank it.  Never restore a maximized
+  # window; only un-minimize.  If anything shrinks it, re-maximize.
+  $wasZoomed = [VaScreen.Native]::IsZoomed($h)
   foreach ($try in 1..3) {
     # Alt-key trick: Windows lets a process that just sent input
     # bring another window to the foreground.
@@ -76,12 +83,101 @@ function Focus-Window($w) {
     # Alt alone activates the menu bar; Esc leaves menu mode.
     [VaScreen.Native]::keybd_event(0x1B, 0, 0, [IntPtr]::Zero)
     [VaScreen.Native]::keybd_event(0x1B, 0, 2, [IntPtr]::Zero)
-    [void][VaScreen.Native]::ShowWindow([IntPtr]$w.hwnd, 9)
-    [void][VaScreen.Native]::SetForegroundWindow([IntPtr]$w.hwnd)
+    if ([VaScreen.Native]::IsIconic($h)) {
+      [void][VaScreen.Native]::ShowWindow($h, 9)  # SW_RESTORE, minimized only
+    }
+    [void][VaScreen.Native]::SetForegroundWindow($h)
     Start-Sleep -Milliseconds 450
+    if ($wasZoomed -and -not [VaScreen.Native]::IsZoomed($h)) {
+      [void][VaScreen.Native]::ShowWindow($h, 3)  # SW_MAXIMIZE, undo shrink
+      Start-Sleep -Milliseconds 300
+    }
     if ([VaScreen.Native]::GetForegroundWindow().ToInt64() -eq $w.hwnd) {
       return $true
     }
+  }
+  return $false
+}
+
+function Get-ElementValue($el) {
+  if ($null -eq $el) { return $null }
+  try {
+    return $el.GetCurrentPattern(
+      [System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+  } catch {}
+  try {
+    return $el.GetCurrentPattern(
+      [System.Windows.Automation.TextPattern]::Pattern).DocumentRange.GetText(4000)
+  } catch {}
+  return $null
+}
+
+function Find-Composer($root) {
+  # The chat composer, NOT the first Edit in the tree: in Muse web the
+  # first Edit is the sidebar "Search" box and the composer is the
+  # Edit named "Message" at the bottom (proven by UIA probe
+  # 2026-12-17).  Score candidates; search/address boxes are excluded.
+  if ($null -eq $root) { return $null }
+  $best = $null; $bestScore = -1
+  $queue = New-Object System.Collections.Queue
+  $queue.Enqueue($root); $seen = 0
+  while ($queue.Count -gt 0 -and $seen -lt 2000) {
+    $el = $queue.Dequeue(); $seen++
+    try {
+      $cur = $el.Current
+      $type = $cur.ControlType.ProgrammaticName -replace "ControlType\.", ""
+      if ($type -in @("Edit", "Document") -and $cur.IsKeyboardFocusable -and
+          -not $cur.IsOffscreen) {
+        $name = [string]$cur.Name
+        $rect = $cur.BoundingRectangle
+        $excluded = $name -match "(?i)^(search|\u0628\u062d\u062b|address|url|find)$"
+        if (-not $excluded -and $rect.Width -gt 80) {
+          $score = [int]$rect.Y
+          if ($name -match "(?i)message|\u0631\u0633\u0627\u0644|\u0627\u0643\u062a\u0628|type a|chat") { $score += 100000 }
+          if ($type -eq "Edit") { $score += 5000 }
+          if ($score -gt $bestScore) { $bestScore = $score; $best = $el }
+        }
+      }
+      $child = $script:Walker.GetFirstChild($el)
+      while ($null -ne $child) {
+        $queue.Enqueue($child)
+        $child = $script:Walker.GetNextSibling($child)
+      }
+    } catch {}
+  }
+  return $best
+}
+
+function Find-SendButton($root, $labels) {
+  # Exact-name Button only (the Muse composer container is also a
+  # Button whose name CONTAINS "Send" - never invoke that).
+  if ($null -eq $root) { return $null }
+  $queue = New-Object System.Collections.Queue
+  $queue.Enqueue($root); $seen = 0
+  while ($queue.Count -gt 0 -and $seen -lt 2000) {
+    $el = $queue.Dequeue(); $seen++
+    try {
+      $cur = $el.Current
+      $type = $cur.ControlType.ProgrammaticName -replace "ControlType\.", ""
+      if ($type -eq "Button" -and $cur.IsEnabled -and -not $cur.IsOffscreen -and
+          $labels -contains $cur.Name) { return $el }
+      $child = $script:Walker.GetFirstChild($el)
+      while ($null -ne $child) {
+        $queue.Enqueue($child)
+        $child = $script:Walker.GetNextSibling($child)
+      }
+    } catch {}
+  }
+  return $null
+}
+
+function Wait-ComposerCleared($root, [string]$text) {
+  foreach ($i in 1..8) {
+    Start-Sleep -Milliseconds 300
+    $comp = Find-Composer $root
+    $val = Get-ElementValue $comp
+    if ([string]::IsNullOrWhiteSpace($val)) { return $true }
+    if ($text -and -not $val.Contains($text)) { return $true }
   }
   return $false
 }
@@ -288,46 +384,75 @@ try {
         }
         $result.foreground = Get-WindowInfo ([VaScreen.Native]::GetForegroundWindow())
       }
-      # Put keyboard focus into the editable element itself (menu bars
-      # and toolbars otherwise steal it after a window focus change).
-      try {
-        $root = Get-UiaRoot ([VaScreen.Native]::GetForegroundWindow())
-        foreach ($ct in @([System.Windows.Automation.ControlType]::Edit,
-                          [System.Windows.Automation.ControlType]::Document)) {
-          $cond = New-Object System.Windows.Automation.PropertyCondition(
-            $script:AE::ControlTypeProperty, $ct)
-          $edit = $root.FindFirst(
-            [System.Windows.Automation.TreeScope]::Descendants, $cond)
-          if ($null -ne $edit -and $edit.Current.IsKeyboardFocusable) {
-            $edit.SetFocus(); Start-Sleep -Milliseconds 200; break
-          }
-        }
-      } catch {}
-      $focused = Get-FocusedInfo
-      $result.focused_before = $focused
-      $editableTypes = @("Edit", "Document", "ComboBox", "Text")
-      if ($focused -and $focused.type -notin $editableTypes -and
-          -not $spec.force) {
-        $result.detail = "focused control is not editable: $($focused.type) $($focused.name)"
+      $root = Get-UiaRoot ([VaScreen.Native]::GetForegroundWindow())
+      $composer = Find-Composer $root
+      if ($null -eq $composer) {
+        $result.detail = "no composer found"
         break
       }
-      $oldClip = $null
-      try { $oldClip = Get-Clipboard -Raw } catch {}
-      Set-Clipboard -Value $spec.text
-      Start-Sleep -Milliseconds 120
-      Send-KeyCombo "^v"
-      Start-Sleep -Milliseconds 350
-      $after = Get-FocusedInfo
-      $result.focused_after = $after
-      $result.verified = [bool]($after -and $after.value -and
-        $after.value.Contains($spec.text))
-      if ($null -ne $oldClip) {
-        Start-Sleep -Milliseconds 150
-        try { Set-Clipboard -Value $oldClip } catch {}
-        $result.clipboard_restored = $true
+      $result.composer_name = $composer.Current.Name
+      $before = Get-ElementValue $composer
+      $result.composer_before_len = $(if ($before) { $before.Length } else { 0 })
+      if (-not [string]::IsNullOrWhiteSpace($before) -and
+          -not $before.Contains($spec.text)) {
+        # Ahmed's own unsent draft: never type over it or send it.
+        $result.detail = "composer not empty"
+        break
       }
-      $result.ok = $true
-      $result.detail = "pasted via clipboard"
+      $verified = $false; $method = ""
+      # 1) UIA SetValue: proven on Muse web (paste into Chrome web
+      #    content silently failed in live tests 2026-12-17).  Retry
+      #    with a freshly found composer + real click; the element can
+      #    go stale when the page re-renders.
+      foreach ($attempt in 1..3) {
+        if ($verified) { break }
+        $composer = Find-Composer $root
+        if ($null -eq $composer) { break }
+        try {
+          $r = $composer.Current.BoundingRectangle
+          [void][VaScreen.Native]::SetCursorPos(
+            [int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
+          Start-Sleep -Milliseconds 120
+          [VaScreen.Native]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
+          [VaScreen.Native]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
+          Start-Sleep -Milliseconds 250
+          $composer = Find-Composer $root
+          $vp = $composer.GetCurrentPattern(
+            [System.Windows.Automation.ValuePattern]::Pattern)
+          if ($vp.Current.IsReadOnly) {
+            $result.setvalue_error = "composer read-only"
+          } else {
+            $vp.SetValue($spec.text)
+            Start-Sleep -Milliseconds 500
+            $val = Get-ElementValue (Find-Composer $root)
+            $verified = [bool]($val -and $val.Contains($spec.text))
+            if ($verified) { $method = "setvalue" }
+          }
+        } catch { $result.setvalue_error = $_.Exception.Message }
+      }
+      # 2) Clipboard paste fallback, also verified.
+      if (-not $verified) {
+        $oldClip = $null
+        try { $oldClip = Get-Clipboard -Raw } catch {}
+        Set-Clipboard -Value $spec.text
+        Start-Sleep -Milliseconds 120
+        Send-KeyCombo "^v"
+        Start-Sleep -Milliseconds 500
+        $val = Get-ElementValue (Find-Composer $root)
+        $verified = [bool]($val -and $val.Contains($spec.text))
+        if ($verified) { $method = "paste" }
+        if ($null -ne $oldClip) {
+          try { Set-Clipboard -Value $oldClip } catch {}
+          $result.clipboard_restored = $true
+        }
+      }
+      $result.verified = $verified
+      $result.method = $method
+      $result.focused_after = Get-FocusedInfo
+      # Honest: ok ONLY when the text is really in the composer.
+      $result.ok = $verified
+      $result.detail = $(if ($verified) { "typed via $method, verified" }
+                         else { "type not verified" })
     }
     "send" {
       if ($spec.window) {
@@ -339,21 +464,64 @@ try {
           # Never press Enter/send in the wrong window.
           $result.detail = "could not focus: $($target.title)"; break
         }
+        $result.foreground = Get-WindowInfo ([VaScreen.Native]::GetForegroundWindow())
       }
       $root = Get-UiaRoot ([VaScreen.Native]::GetForegroundWindow())
-      $sent = $false
-      foreach ($label in @($spec.send_labels)) {
-        $r = Invoke-Element $root $label
-        if ($r.ok) {
-          $result.detail = $r.detail; $sent = $true; break
+      $composer = Find-Composer $root
+      if ($null -eq $composer) {
+        $result.detail = "no composer found"; break
+      }
+      $result.composer_name = $composer.Current.Name
+      $before = Get-ElementValue $composer
+      if ([string]::IsNullOrWhiteSpace($before)) {
+        $result.detail = "composer empty, nothing to send"; break
+      }
+      if ($spec.text -and -not $before.Contains($spec.text)) {
+        # Composer holds something else (Ahmed's own draft): do not
+        # send it under a false claim.
+        $result.detail = "composer mismatch"; break
+      }
+      $labels = @($spec.send_labels)
+      $cleared = $false; $method = ""
+      # 1) Click the real Send button (Invoke), verify cleared.
+      $btn = Find-SendButton $root $labels
+      if ($null -ne $btn) {
+        try {
+          $btn.GetCurrentPattern(
+            [System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+          $method = "invoke-send"
+          $cleared = Wait-ComposerCleared $root $spec.text
+        } catch {}
+      }
+      # 2) Mouse click on the Send button, verify cleared.
+      if (-not $cleared) {
+        $btn = Find-SendButton $root $labels
+        if ($null -ne $btn) {
+          $r = $btn.Current.BoundingRectangle
+          [void][VaScreen.Native]::SetCursorPos(
+            [int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
+          Start-Sleep -Milliseconds 150
+          [VaScreen.Native]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
+          [VaScreen.Native]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
+          $method = "click-send"
+          $cleared = Wait-ComposerCleared $root $spec.text
         }
       }
-      if (-not $sent) {
-        [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
-        $result.detail = "pressed Enter"
+      # 3) Enter inside the composer only, verify cleared.
+      if (-not $cleared) {
+        $comp = Find-Composer $root
+        try { $comp.SetFocus(); Start-Sleep -Milliseconds 200 } catch {}
+        [VaScreen.Native]::keybd_event(0x0D, 0, 0, [IntPtr]::Zero)
+        [VaScreen.Native]::keybd_event(0x0D, 0, 2, [IntPtr]::Zero)
+        $method = "enter"
+        $cleared = Wait-ComposerCleared $root $spec.text
       }
-      Start-Sleep -Milliseconds 300
-      $result.ok = $true
+      $result.verified_cleared = $cleared
+      $result.method = $method
+      # Honest: ok ONLY when the composer actually cleared.
+      $result.ok = $cleared
+      $result.detail = $(if ($cleared) { "sent via $method, composer cleared" }
+                         else { "send not verified, text left in composer" })
     }
     "click" {
       $root = Get-UiaRoot $fg

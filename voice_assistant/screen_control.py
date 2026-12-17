@@ -290,14 +290,17 @@ def execute_screen(spec: dict, runner=None) -> dict:
     if op == "dictate":
         data = run("type", {"text": spec.get("text", ""),
                             "window": spec.get("window", "")})
-        if data.get("ok"):
+        if data.get("ok") and data.get("verified"):
             where = spec.get("target_word") or "الخانة"
             verified = data.get("verified")
             return {"ok": True, "verified": bool(verified),
                     "spoken_ar": f"كتبت في {where}. قول ابعت لو عاوز تبعتها",
                     "detail": data.get("detail", ""), "data": data}
         detail = data.get("detail", "")
-        if "window not found" in detail:
+        if "composer not empty" in detail:
+            spoken = ("فيه كلام مكتوب أصلًا في الخانة، "
+                      "مش هكتب فوقه ولا أبعته")
+        elif "window not found" in detail:
             spoken = f"مش لاقي نافذة {spec.get('target_word', '')} مفتوحة"
         elif "not editable" in detail:
             spoken = "مفيش خانة كتابة مركزة، دوس على الخانة الأول"
@@ -310,6 +313,7 @@ def execute_screen(spec: dict, runner=None) -> dict:
         if not typed.get("ok"):
             return typed
         sent = execute_screen({"op": "send",
+                               "text": spec.get("text", ""),
                                "window": spec.get("window", "")},
                               runner=runner)
         if sent.get("ok"):
@@ -321,10 +325,23 @@ def execute_screen(spec: dict, runner=None) -> dict:
                 "detail": sent.get("detail", "")}
     if op == "send":
         data = run("send", {"window": spec.get("window", ""),
+                            "text": spec.get("text", ""),
                             "send_labels": SEND_LABELS})
-        return {"ok": bool(data.get("ok")),
-                "spoken_ar": "بعتها" if data.get("ok") else "معرفتش أبعت",
-                "detail": data.get("detail", ""), "data": data}
+        # «بعتها» only when the composer verifiably cleared; a helper
+        # that merely pressed something is a false success (live bug
+        # 2026-12-17: claimed sent, text still in composer).
+        ok = bool(data.get("ok")) and bool(data.get("verified_cleared"))
+        detail = data.get("detail", "")
+        if ok:
+            spoken = "بعتها"
+        elif "composer mismatch" in detail:
+            spoken = "اللي في الخانة مش الرسالة اللي قلتها، مبعتش حاجة"
+        elif "composer empty" in detail:
+            spoken = "الخانة فاضية، مفيش حاجة تتبعت"
+        else:
+            spoken = "معرفتش أبعت، الرسالة لسه في الخانة"
+        return {"ok": ok, "verified_cleared": ok,
+                "spoken_ar": spoken, "detail": detail, "data": data}
     if op == "click":
         data = run("click", {"label": spec.get("label", "")})
         return {"ok": bool(data.get("ok")),
