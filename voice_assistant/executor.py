@@ -27,7 +27,7 @@ class BrowserExecutor:
             elif action.kind == "screenshot":
                 self.page.screenshot(path="logs/screenshot.png"); detail = "logs/screenshot.png"
             elif action.kind == "note":
-                detail = "ملحوظة بس، مفيش تنفيذ"
+                detail = "note only, nothing executed"
             else:
                 ok, detail = False, f"unknown kind {action.kind}"
         except Exception as e:
@@ -66,7 +66,8 @@ def run_plan(plan, executor, auto_yes: bool = False, input_fn=input, mode: str =
     for a in plan.actions:
         if mode in ("guide", "dry-run"):
             r = {"kind": a.kind, "target": a.target, "ok": True, "mode": mode,
-                 "detail": ("شرح بس، مفيش تنفيذ" if mode == "guide" else "dry-run: كان هيتنفذ كده، مفيش تنفيذ فعلي"),
+                 "detail": ("guide only, nothing executed" if mode == "guide"
+                            else "dry-run: this is what would run, nothing actually executed"),
                  "seconds": 0}
             log(r); results.append(r); continue
         if KILL.exists():

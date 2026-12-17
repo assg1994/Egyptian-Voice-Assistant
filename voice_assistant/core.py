@@ -3,13 +3,24 @@
 import json, re, time, os
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
+from urllib.parse import quote_plus
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG = ROOT / "logs" / "actions.jsonl"
 RECIPES = ROOT / "recipes"
 KILL = ROOT / "STOP"          # kill switch: create this file to halt
 RED = re.compile(r"(ابعت|ارسل|احذف|امسح|ادفع|اشتري|باسورد|كلمة السر|send|delete|pay|buy|password)", re.I)
-YELLOW = re.compile(r"(افتح|دور|ابحث|اكتب|اضغط|انقر|روح|open|search|type|click|go to)", re.I)
+YELLOW = re.compile(r"(افتح|دور|ابحث|اكتب|اضغط|انقر|روح|شوفلي|هاتلي|قولي|كم سعر|كام سعر|بكام|سعر|اخبار|أخبار|طقس|open|search|type|click|go to)", re.I)
+# Explicit Egyptian search verbs: «دور على/عن», «ابحث عن», «شوفلي», «هاتلي»...
+SEARCH_VERB = re.compile(
+    r"^(?:دورلي|دور|ابحثلي|ابحث|شوفلي|هاتلي|اعرفلي|قولي|قول\s+لي|search|find|look\s+up)"
+    r"(?:\s+(?:عن|على|علي|لـ|ل))?\s+(.+)$", re.I)
+# Question / information intents with no search verb, e.g. the real mic test:
+# «كم سعر الدولار النهارده؟» must become a browser search, not an empty note.
+QUESTION_INTENT = re.compile(
+    r"^(?:كم|كام|بكام|ايه|إيه|امتى|امتي|فين|مين|ليه|ازاي|إزاي|هل|اخبار|أخبار|سعر|"
+    r"طقس|حالة\s+الطقس|نتيجة|مواعيد|ميعاد|what|when|where|who|why|how|price\s+of)\b"
+    r"|(?:سعر|بكام|اخبار|أخبار|طقس)\b", re.I)
 
 @dataclass
 class Action:
@@ -34,26 +45,33 @@ SITES = {"جوجل": "https://www.google.com", "يوتيوب": "https://www.yout
          "جيتهاب": "https://github.com", "github": "https://github.com",
          "google": "https://www.google.com", "youtube": "https://www.youtube.com"}
 
+def _search_action(query: str, risk: str) -> Action:
+    q = " ".join(query.strip(" .؟?،,").split())
+    # A browser search opens a page: yellow (confirm in live mode), unless the
+    # command itself is red, in which case the red manual gate stays.
+    return Action("search", "https://www.google.com/search?q=" + quote_plus(q),
+                  q, "red" if risk == "red" else "yellow")
+
 def plan_rules(command: str) -> Plan:
     """Deterministic Egyptian-Arabic/English intent planner (offline, free)."""
     c = command.strip()
     risk = classify(c)
-    acts = []
-    m = re.search(r"(?:دور|ابحث|search)(?:\s+عن|\s+على|\s+علي)?\s+(.+)", c, re.I)
-    if m:
-        q = m.group(1).strip(" .؟?")
-        acts.append(Action("search", "https://www.google.com/search?q=" + q.replace(" ", "+"), q, risk))
-        return Plan(c, acts)
-    for name, url in SITES.items():
-        if name in c.lower():
-            acts.append(Action("open_url", url, name, risk)); return Plan(c, acts)
+    m = SEARCH_VERB.search(c)
+    if m and m.group(1).strip(" .؟?"):
+        return Plan(c, [_search_action(m.group(1), risk)])
     m = re.search(r"https?://\S+", c)
     if m:
-        acts.append(Action("open_url", m.group(0), "", risk)); return Plan(c, acts)
+        return Plan(c, [Action("open_url", m.group(0), "", risk)])
     if re.search(r"(سكرين|صورة الشاشة|screenshot)", c, re.I):
-        acts.append(Action("screenshot", "", "", "green")); return Plan(c, acts)
-    acts.append(Action("note", "", c, risk))
-    return Plan(c, acts)
+        return Plan(c, [Action("screenshot", "", "", "green")])
+    # «كم سعر الدولار النهارده؟» / «سعر الدولار اليوم» / «ايه اخبار الطقس»:
+    # a spoken question is a search request, never an empty note.
+    if QUESTION_INTENT.search(c) or (c.endswith(("؟", "?")) and len(c.split()) >= 2):
+        return Plan(c, [_search_action(c, risk)])
+    for name, url in SITES.items():
+        if name in c.lower():
+            return Plan(c, [Action("open_url", url, name, risk)])
+    return Plan(c, [Action("note", "", c, risk)])
 
 def plan_llm(command: str, cfg: dict) -> Plan | None:
     """Optional planner: local Ollama qwen2.5:7b or Gemini free key from env.
@@ -93,12 +111,12 @@ def confirm(action: Action, auto_yes: bool = False, input_fn=input) -> bool:
     if action.risk == "green":
         return True
     if action.risk == "red":
-        print(f"🔴 إجراء حساس: {action.kind} {action.target} {action.value}")
-        return input_fn("اكتب «تمام» بنفسك للتنفيذ: ").strip() == "تمام"
-    print(f"🟡 {action.kind} → {action.target} {action.value}")
+        print(f"RED sensitive action: {action.kind} {action.target} {action.value}")
+        return input_fn("Type tamam (in Arabic) yourself to execute: ").strip() == "تمام"
+    print(f"YELLOW {action.kind} -> {action.target} {action.value}")
     if auto_yes:
-        print("   (تأكيد تلقائي للتجربة)"); return True
-    return input_fn("تمام؟ [تمام/لأ] ").strip() in ("تمام", "ايوه", "أيوه", "yes", "y")
+        print("   (auto-confirm for testing)"); return True
+    return input_fn("OK? [tamam/laa] ").strip() in ("تمام", "tamam", "ايوه", "أيوه", "yes", "y")
 
 def log(event: dict):
     LOG.parent.mkdir(exist_ok=True)

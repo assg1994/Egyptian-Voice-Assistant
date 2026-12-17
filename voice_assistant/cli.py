@@ -29,6 +29,10 @@ def main():
     ap.add_argument("--no-wake-check", action="store_true",
                     help="do not detect/strip the configured wake phrase")
     a = ap.parse_args()
+    # ASCII summary first: Windows Terminal has no bidi shaping, so Arabic
+    # lines render reversed there. The Arabic transcript is still printed
+    # (UTF-8) for terminals that handle RTL, after the readable summary.
+    wake_detected = False
     if a.recipe:
         plan = load_recipe(a.recipe)
     else:
@@ -36,7 +40,8 @@ def main():
         if a.wav:
             from .stt import transcribe
             r = transcribe(a.wav, CFG["whisper_model"])
-            print("🎙️ سمعت:", r["text"], f"({r['language']} {r['language_probability']})")
+            print(f"HEARD: language={r['language']} confidence={r['language_probability']}")
+            print("TRANSCRIPT (Arabic):", r["text"])
             cmd = r["text"]
         if not cmd:
             ap.error("--text or --wav or --recipe required")
@@ -46,14 +51,23 @@ def main():
                 cfg["wake_word"] = a.wake_word
                 cfg["wake_word_aliases"] = [a.wake_word]
             wake = WakeWordDetector.from_config(cfg).process_transcript(cmd)
+            wake_detected = wake.detected
+            print(f"WAKE: {'yes' if wake.detected else 'no'}")
             if wake.detected:
-                print("✨ سمعت كلمة التنبيه:", wake.phrase)
                 if not wake.command:
-                    print("👂 أنا سامعك، قول الأمر اللي عاوزه.")
+                    print("LISTENING: wake phrase only, say the command.")
                     return 0
                 cmd = wake.command
+        print("COMMAND (Arabic):", cmd)
         plan = make_plan(cmd, CFG)
-    print("📋 الخطة:", [(x.kind, x.target, x.risk) for x in plan.actions], "via", plan.source)
+    kinds = ", ".join(f"{x.kind}/{x.risk}" for x in plan.actions) or "none"
+    print(f"PLAN: {kinds} via {plan.source}")
+    for x in plan.actions:
+        if x.value:
+            print(f"QUERY/VALUE (Arabic): {x.value}")
+        if x.target:
+            print(f"TARGET: {x.target}")
+    print(f"MODE: {a.mode}" + (" (nothing executed)" if a.mode != "live" else ""))
     if a.mode in ("guide", "dry-run"):
         ex = DesktopExecutor(dry_run=True)  # never launch browser/desktop in dry modes
     else:
@@ -64,7 +78,7 @@ def main():
         if hasattr(ex, "close"): ex.close()
     print(json.dumps(results, ensure_ascii=False, indent=2))
     if a.save_recipe and all(r["ok"] for r in results):
-        print("💾 recipe:", save_recipe(a.save_recipe, plan))
+        print("RECIPE SAVED:", save_recipe(a.save_recipe, plan))
     return 0 if all(r["ok"] for r in results) else 1
 
 if __name__ == "__main__":
