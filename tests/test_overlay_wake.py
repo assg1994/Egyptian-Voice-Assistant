@@ -3,7 +3,10 @@ import sys
 sys.path.insert(0, ".")
 
 from voice_assistant.overlay import (
+    MAX_LIFETIME_SECONDS,
     MOTION,
+    STALE_STATE_SECONDS,
+    _StateWatcher,
     WS_EX_NOACTIVATE,
     WS_EX_TRANSPARENT,
     band_color,
@@ -32,6 +35,35 @@ def test_wake_aliases_and_no_false_positive():
     assert detect_wake_word("يا المساعد افتح جوجل").detected
     assert not detect_wake_word("المساعد ده كويس").detected
     assert normalize_text("يَا مُسَاعِد!") == "يا مساعد"
+
+
+def test_wake_stt_confusion_ya_heard_as_la():
+    # Real live-test failure 2026-12-17: Ahmed said «يا مساعد دور على سعر
+    # الدولار النهارده», Whisper transcribed «لا مساعد دور على سعر الدولار
+    # النهاردة» and WAKE was no, leaking the wake words into the query.
+    result = detect_wake_word("لا مساعد دور على سعر الدولار النهاردة")
+    assert result.detected, result
+    assert result.command == "دور علي سعر الدولار النهارده", result
+    # Same recording re-transcribed ended «للأرض» instead of «النهاردة».
+    result = detect_wake_word("لا مساعد دور على سعر الدولار للأرض.")
+    assert result.detected, result
+    assert result.command == "دور علي سعر الدولار للارض", result
+    # Other start-of-utterance confusions / variants.
+    for text in (
+        "لا المساعد افتح جوجل",
+        "لامساعد افتح جوجل",
+        "طيب لا مساعد افتح جوجل",
+        "ي مساعد افتح جوجل",
+        "ياه مساعد افتح جوجل",
+        "ياا مساعد افتح جوجل",
+        "يا مساعده افتح جوجل",
+        "يَا مُسَاعِد، افتح جوجل",
+        "يا مســاعد افتح جوجل",
+    ):
+        assert detect_wake_word(text).detected, text
+    # «لا مساعد» mid-sentence is ordinary speech, never a wake phrase.
+    assert not detect_wake_word("قول لا مساعد ده مش شغال").detected
+    assert not detect_wake_word("انا لا مساعد ولا حاجه").detected
 
 
 def test_wake_detector_callback_cooldown():
@@ -90,11 +122,43 @@ def test_rendered_frame_centre_transparent_edges_glowing():
     assert int(frame[:, :, 3].max()) > 120
 
 
+def test_overlay_cleanup_watchdogs():
+    # Real case 2026-12-17: terminal closed before "done" was written and
+    # the detached glow stayed on screen until its 180s timeout.
+    now = [1000.0]
+    clock = lambda: now[0]
+    # Hard cap: asking for 180s still caps at the maximum lifetime.
+    watcher = _StateWatcher("listening", None, 180, clock=clock)
+    assert watcher.timeout == MAX_LIFETIME_SECONDS
+    assert watcher.poll()[0]
+    now[0] += STALE_STATE_SECONDS + 1  # stale state, no update ever came
+    assert watcher.poll() == (False, 0.0)
+    # Parent (launcher/terminal) death kills the glow immediately.
+    now[0] = 2000.0
+    alive = [True]
+    watcher = _StateWatcher(
+        "thinking", None, 60, parent_pid=4242, clock=clock,
+        parent_alive_fn=lambda pid: alive[0],
+    )
+    assert watcher.poll()[0]
+    alive[0] = False  # terminal closed / launcher exited
+    assert watcher.poll() == (False, 0.0)
+    # Done fades out and then dies; off dies at once.
+    now[0] = 3000.0
+    watcher = _StateWatcher("done", None, 60, clock=clock)
+    assert watcher.poll()[0]
+    now[0] += 2.0
+    assert watcher.poll() == (False, 0.0)
+    assert _StateWatcher("off", None, 60, clock=clock).poll() == (False, 0.0)
+
+
 if __name__ == "__main__":
     test_wake_phrase_default_and_command_stripping()
     test_wake_aliases_and_no_false_positive()
+    test_wake_stt_confusion_ya_heard_as_la()
     test_wake_detector_callback_cooldown()
     test_overlay_geometry_and_click_through_style()
     test_clouds_and_illumination_move_in_opposite_directions()
     test_rendered_frame_centre_transparent_edges_glowing()
+    test_overlay_cleanup_watchdogs()
     print("overlay/wake tests PASS")

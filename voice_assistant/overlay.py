@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -52,6 +53,53 @@ CLICK_THROUGH_MASK = (
 )
 
 DEFAULT_DEPTH = 150  # how far the clouds reach in from each edge (px, full res)
+
+# Cleanup watchdogs: the glow must never stay stuck on screen.  Real case
+# (Ahmed, 2026-12-17): closing the Live Test terminal before the launcher
+# wrote "done" left the detached overlay glowing until its 180s timeout.
+# Now the lifetime is hard-capped, a stale state fades out, and the overlay
+# exits as soon as its parent (launcher) process dies.
+MAX_LIFETIME_SECONDS = 60.0
+STALE_STATE_SECONDS = 45.0
+FADE_OUT_SECONDS = 1.6
+
+
+def parent_alive(pid: int | None) -> bool:
+    """True while process ``pid`` exists (no pid = no parent to watch)."""
+    if not pid:
+        return True
+    pid = int(pid)
+    if pid == os.getpid():
+        return True
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                # Access denied means it exists; anything else = gone.
+                return kernel32.GetLastError() == 5
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == 259  # STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True  # never kill the glow on a check error alone
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def normalize_state(state: str | None) -> str:
@@ -362,11 +410,17 @@ def render_preview_frame(width=1280, height=720, state="listening",
 class _StateWatcher:
     """Shared state-file / lifetime logic for both overlay backends."""
 
-    def __init__(self, state, state_file, timeout):
+    def __init__(self, state, state_file, timeout, parent_pid=None,
+                 clock=time.monotonic, parent_alive_fn=None):
         self.state = normalize_state(state)
         self.state_file = Path(state_file) if state_file else None
-        self.timeout = max(1.0, float(timeout))
-        self.started = time.monotonic()
+        # Hard cap: no caller can keep the glow alive past the maximum.
+        self.timeout = min(max(1.0, float(timeout)), MAX_LIFETIME_SECONDS)
+        self.parent_pid = int(parent_pid) if parent_pid else None
+        self._clock = clock
+        self._parent_alive = parent_alive_fn or parent_alive
+        self.started = self._clock()
+        self.last_state_change = self.started
         self.done_since = self.started if self.state == "done" else None
         self._state_mtime = None
         self._read_state_file(force=True)
@@ -385,29 +439,45 @@ class _StateWatcher:
             return
         if new_state != self.state:
             self.state = new_state
-            self.done_since = time.monotonic() if new_state == "done" else None
+            self.last_state_change = self._clock()
+            self.done_since = self.last_state_change if new_state == "done" else None
 
     def poll(self):
-        """Return (alive, fade).  Done fades out over ~1.6 seconds."""
-        now = time.monotonic()
+        """Return (alive, fade).
+
+        Dies (fade 0) on: state off, parent/launcher process exit (terminal
+        closed), the hard lifetime cap, or a stale state with no update.
+        Done and the watchdogs fade out smoothly over ~1.6 seconds.
+        """
+        now = self._clock()
         elapsed = now - self.started
         self._read_state_file()
-        if self.state == "off" or elapsed >= self.timeout:
+        if self.state == "off":
+            return False, 0.0
+        if self.parent_pid and not self._parent_alive(self.parent_pid):
+            return False, 0.0
+        deadline = min(self.started + self.timeout,
+                       self.last_state_change + STALE_STATE_SECONDS)
+        if now >= deadline:
             return False, 0.0
         # Gentle fade-in so the clouds bloom instead of popping.
         fade = min(1.0, elapsed / 0.45)
+        # Fade into the watchdog deadline instead of vanishing abruptly.
+        remaining = deadline - now
+        if remaining < FADE_OUT_SECONDS:
+            fade *= max(0.0, remaining / FADE_OUT_SECONDS)
         if self.state == "done":
             if self.done_since is None:
                 self.done_since = now
             done_for = now - self.done_since
-            if done_for >= 1.6:
+            if done_for >= FADE_OUT_SECONDS:
                 return False, 0.0
-            fade *= max(0.0, 1.0 - done_for / 1.6)
+            fade *= max(0.0, 1.0 - done_for / FADE_OUT_SECONDS)
         return True, fade
 
     @property
     def elapsed(self) -> float:
-        return time.monotonic() - self.started
+        return self._clock() - self.started
 
 
 class _WindowsLayeredOverlay:
@@ -503,10 +573,15 @@ class _WindowsLayeredOverlay:
                 ("lpszClassName", wintypes.LPCWSTR),
             ]
 
+        def _proc(hwnd, msg, wp, lp):
+            if msg in (0x0010, 0x0002):  # WM_CLOSE / WM_DESTROY
+                user32.PostQuitMessage(0)
+                return 0
+            return user32.DefWindowProcW(hwnd, msg, wp, lp)
+
         self._wndproc = ctypes.WINFUNCTYPE(
             ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
-            wintypes.WPARAM, wintypes.LPARAM)(
-            lambda hwnd, msg, wp, lp: user32.DefWindowProcW(hwnd, msg, wp, lp))
+            wintypes.WPARAM, wintypes.LPARAM)(_proc)
         wc = WNDCLASS()
         wc.lpfnWndProc = ctypes.cast(self._wndproc, ctypes.c_void_p)
         wc.hInstance = self.kernel32.GetModuleHandleW(None)
@@ -719,9 +794,11 @@ class EdgeGlowOverlay:
 
     def __init__(self, state: str = "listening",
                  state_file: str | Path | None = None,
-                 timeout: float = 120.0, thickness: int = DEFAULT_DEPTH,
-                 bands: int = 10):
-        self.watcher = _StateWatcher(state, state_file, timeout)
+                 timeout: float = MAX_LIFETIME_SECONDS,
+                 thickness: int = DEFAULT_DEPTH,
+                 bands: int = 10, parent_pid: int | None = None):
+        self.watcher = _StateWatcher(state, state_file, timeout,
+                                     parent_pid=parent_pid)
         # Legacy launchers passed the old 22px strip thickness; the cloud
         # depth needs more room, so treat tiny values as "use default".
         self.depth = int(thickness) if int(thickness) >= 60 else DEFAULT_DEPTH
@@ -791,8 +868,10 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Ambient cloud-light overlay")
     parser.add_argument("--state", choices=STATES, default="listening")
     parser.add_argument("--state-file")
-    parser.add_argument("--seconds", type=float, default=120.0,
-                        help="maximum lifetime before auto-hide")
+    parser.add_argument("--seconds", type=float, default=MAX_LIFETIME_SECONDS,
+                        help="maximum lifetime before auto-hide (hard-capped)")
+    parser.add_argument("--parent-pid", type=int, default=None,
+                        help="exit as soon as this launcher process dies")
     parser.add_argument("--thickness", type=int, default=DEFAULT_DEPTH,
                         help="cloud depth in px (legacy small values ignored)")
     parser.add_argument("--self-test", action="store_true",
@@ -802,7 +881,8 @@ def main(argv=None) -> int:
         print(self_test())
         return 0
     EdgeGlowOverlay(state=args.state, state_file=args.state_file,
-                    timeout=args.seconds, thickness=args.thickness).run()
+                    timeout=args.seconds, thickness=args.thickness,
+                    parent_pid=args.parent_pid).run()
     return 0
 
 

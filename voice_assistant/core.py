@@ -107,16 +107,20 @@ def make_plan(command: str, cfg: dict) -> Plan:
 def confirm(action: Action, auto_yes: bool = False, input_fn=input) -> bool:
     """Confirm-before-every-action gate. Red = manual always (never auto)."""
     if KILL.exists():
-        print("⛔ Kill switch (STOP file) — halted."); return False
+        print("STOP: kill switch (STOP file) - halted."); return False
     if action.risk == "green":
         return True
     if action.risk == "red":
-        print(f"RED sensitive action: {action.kind} {action.target} {action.value}")
-        return input_fn("Type tamam (in Arabic) yourself to execute: ").strip() == "تمام"
-    print(f"YELLOW {action.kind} -> {action.target} {action.value}")
+        # Red is never executed by the assistant, even with confirmation.
+        # Send/delete/pay/password stay fully manual for the user.
+        # ASCII only: Arabic values render reversed in Windows Terminal.
+        print(f"RED blocked (manual only, never executed): {action.kind} {action.target}")
+        return False
+    print(f"YELLOW {action.kind} -> {action.target}")
     if auto_yes:
         print("   (auto-confirm for testing)"); return True
-    return input_fn("OK? [tamam/laa] ").strip() in ("تمام", "tamam", "ايوه", "أيوه", "yes", "y")
+    return input_fn("Type yes or tamam to execute, anything else cancels: ").strip().lower() in (
+        "تمام", "tamam", "ايوه", "أيوه", "yes")
 
 def log(event: dict):
     LOG.parent.mkdir(exist_ok=True)
