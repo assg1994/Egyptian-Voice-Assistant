@@ -39,9 +39,21 @@ FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000
 DEFAULT_MIC = "Microphone Array (Realtek(R) Audio)"
 WAKE_PROMPT = ("كلام بالعامية المصرية: يا مساعد، افتح جوجل، دور على سعر "
                "الدولار النهارده، تمام، ايوه، لأ، قف، شكراً يا ريس.")
-CONFIRM_YES = {"تمام", "ايوه", "ايوة", "اه", "yes", "tamam", "اوك", "موافق", "نفذ"}
-CONFIRM_NO = {"لا", "لأ", "الغي", "إلغاء", "الغاء", "قف", "stop", "no", "بلاش"}
-STOP_WORDS = {"قف", "stop", "الغي", "إلغاء"}
+# Ahmed's confirm semantics (2026-12-17): ALLOW = تمام، موافق، يلا بينا،
+# يلا، اوك، اوكي، معاك + equivalents.  STOP/DENY = لا، وقف، متعملش كدا +
+# equivalents.  Negation always wins («لا يلا» = stop); ambiguous = None
+# (re-ask once, then cancel — never execute on ambiguity).
+CONFIRM_YES = {"تمام", "موافق", "يلا", "يالا", "اوك", "أوك", "اوكي", "أوكي",
+               "معاك", "ايوه", "ايوة", "أيوه", "اه", "ماشي", "اعملها",
+               "نفذ", "دوس", "كمل", "صح", "حاضر", "اتفضل", "go", "okay",
+               "ok", "yes", "tamam", "بينا"}
+CONFIRM_NO = {"لا", "لأ", "وقف", "متعملش", "ماتعملش", "متعمل", "استنى",
+              "استني", "الغي", "إلغاء", "الغاء", "بلاش", "سيبك", "رجع",
+              "قف", "stop", "cancel", "no", "مش"}
+CONFIRM_NO_PHRASES = ("متعملش كدا", "ماتعملش كدا", "متعملش كده",
+                      "مش دلوقتي", "لا يلا", "لأ يلا", "سيبك منه",
+                      "بلاش دلوقتي", "وقف كدا")
+STOP_WORDS = {"قف", "وقف", "stop", "الغي", "إلغاء", "استنى", "استني"}
 
 
 def _load_cfg() -> dict:
@@ -211,7 +223,7 @@ class GlowController:
             self.proc = subprocess.Popen(
                 [exe, "-m", "voice_assistant.overlay", "--state", state,
                  "--state-file", str(self.state_file), "--seconds", "60",
-                 "--parent-pid", str(os.getpid()), "--thickness", "150"],
+                 "--parent-pid", str(os.getpid()), "--thickness", "110"],
                 cwd=str(ROOT), stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -299,7 +311,20 @@ def describe_plan_ar(plan: Plan) -> str:
 
 
 def parse_confirm(text: str) -> bool | None:
-    words = set(normalize_text(text).split())
+    """Semantic confirm classifier with negation priority.
+
+    Any stop/negation wins over allow words («لا يلا» = stop,
+    «تمام بس متعملش كدا» = stop).  «مش» alone negates («مش موافق»).
+    Ambiguous/uncertain (no clear allow or deny) returns None so the
+    caller re-asks once and then cancels — never executes.
+    """
+    normalized = normalize_text(text)
+    if not normalized:
+        return None
+    for phrase in CONFIRM_NO_PHRASES:
+        if normalize_text(phrase) in normalized:
+            return False
+    words = set(normalized.split())
     if words & {normalize_text(w) for w in CONFIRM_NO}:
         return False
     if words & {normalize_text(w) for w in CONFIRM_YES}:
@@ -315,6 +340,7 @@ class WakeService:
     glow: GlowController = field(default_factory=GlowController)
     dialog_factory: object = ConfirmDialog
     executor_factory: object = None     # callable -> executor with run/close
+    speaker: object = None              # callable(text)->bool, tests inject
     dry_run: bool = False
     auto_confirm: bool | None = None    # simulation only
     command_timeout_s: float = 8.0
@@ -343,8 +369,11 @@ class WakeService:
         if self.dry_run:
             from .executor import DesktopExecutor
             return DesktopExecutor(dry_run=True)
-        from .executor import BrowserExecutor
-        return BrowserExecutor(headless=False)
+        # Real default Chrome profile via OS shell: ephemeral Playwright
+        # profile triggered Google /sorry and auto-closed (Ahmed live
+        # defect 2026-12-17).  Shell-opened window stays open.
+        from .executor import ShellBrowserExecutor
+        return ShellBrowserExecutor()
 
     # -- main segment handling ---------------------------------------
     def handle_segment(self, segment: Segment,
@@ -455,33 +484,67 @@ class WakeService:
                         executor.close()
                 self._event("executed", action_kind=action.kind,
                             ok=bool(result.get("ok")))
+                if result.get("blocked") and action.kind == "search":
+                    # Honest block report + fallback offer, never bypass.
+                    self._event("search_blocked")
+                    self._speak("جوجل وقف البحث ده دلوقتي. "
+                                "أجرب أبحث في بينج؟")
+                    from .core import Action as _Action, Plan as _Plan
+                    from urllib.parse import quote_plus as _qp
+                    fallback = _Plan(command, [_Action(
+                        "search",
+                        "https://www.bing.com/search?q=" + _qp(action.value),
+                        action.value, "yellow")], "fallback")
+                    if self._confirm(fallback, next_segment):
+                        fb_executor = self._executor()
+                        fb_result = fb_executor.run(fallback.actions[0])
+                        self._event("fallback_executed",
+                                    ok=bool(fb_result.get("ok")),
+                                    blocked=bool(fb_result.get("blocked")))
         finally:
             self.glow.hide()
 
-    def _speak(self, text: str) -> None:
-        """Speak an answer if a TTS module is present, else show it.
+    def _tts_available(self) -> bool:
+        if self.speaker is not None:
+            return True
+        try:
+            from . import tts
+            chosen = tts.tts_status(self.cfg).get("chosen")
+            return bool(chosen and chosen != "null")
+        except Exception:
+            return False
 
-        Interface for the direct-answer/TTS work: provide
-        voice_assistant.tts.speak(text) and answers become spoken with
-        no other change here.  Until then the answer is shown in the
-        Arabic dialog -- still no browser, no terminal.
+    def _speak(self, text: str) -> bool:
+        """Speak in Egyptian Arabic; True only if real TTS spoke.
+
+        Ahmed: «الشاشه اللي بتطلع خليه يرد بالعربي بدالها» — spoken
+        reply is the default, dialog is fallback only.
         """
         if not text:
-            return
+            return False
+        if self.speaker is not None:
+            try:
+                return bool(self.speaker(text))
+            except Exception:
+                return False
         try:
             from . import tts
             chosen = tts.tts_status(self.cfg).get("chosen")
             if chosen and chosen != "null":
                 # Block so our own voice is not re-heard as a command;
                 # queued segments are dropped after each activation.
-                tts.speak(text, block=True, config=self.cfg)
-                return
+                return bool(tts.speak(text, block=True, config=self.cfg))
         except Exception:
             pass
-        self._notify("الإجابة", text)
+        return False
 
     def _notify(self, title: str, text: str) -> None:
+        """Spoken by default; dialog only when TTS unavailable/accessibility."""
+        if self._speak(text):
+            return
         if self.dry_run or sys.platform != "win32":
+            return
+        if not self.cfg.get("confirm_dialog_fallback", True):
             return
         dialog = self.dialog_factory()
         try:
@@ -492,9 +555,8 @@ class WakeService:
         finally:
             dialog.close()
 
-    def _confirm(self, plan: Plan, next_segment) -> bool:
-        if self.auto_confirm is not None:
-            return self.auto_confirm
+    def _confirm_dialog(self, plan: Plan, next_segment) -> bool:
+        """Fallback dialog (TTS unavailable / accessibility / voice failed)."""
         if self.dry_run or sys.platform != "win32":
             return False
         dialog = self.dialog_factory()
@@ -519,6 +581,65 @@ class WakeService:
             return False
         finally:
             dialog.close()
+
+    def _confirm(self, plan: Plan, next_segment) -> bool:
+        """Voice-first confirmation, no popup by default.
+
+        Speaks the plan + «تمام؟», glow=confirming then listening,
+        accepts تمام/أيوه vs لأ/إلغي/قف with echo-guard; timeout=cancel.
+        Dialog only if TTS unavailable, cfg confirm_dialog_default, or
+        voice confirmation fails twice.
+        """
+        if self.auto_confirm is not None:
+            return self.auto_confirm
+        if self.cfg.get("confirm_dialog_default", False) or \
+                not self._tts_available():
+            return self._confirm_dialog(plan, next_segment)
+        prompt = describe_plan_ar(plan).replace("\n", "، ") + " تمام؟"
+        self.glow.set_state("confirming")
+        self._event("voice_confirm_prompt")
+        if not self._speak(prompt):
+            return self._confirm_dialog(plan, next_segment)
+        self.glow.set_state("listening")
+        deadline = time.time() + self.confirm_timeout_s
+        unclear = 0
+        while time.time() < deadline:
+            if next_segment is None:
+                break
+            seg = next_segment(min(0.5, max(0.05, deadline - time.time())))
+            if seg is None:
+                continue
+            heard = self.transcriber.transcribe(seg.audio)
+            # Echo guard: never confirm ourselves.
+            try:
+                from . import tts as _tts
+                if _tts.should_ignore_transcript(
+                        heard, _tts.last_spoken_text(),
+                        _tts.speaking_until()):
+                    self._event("echo_ignored")
+                    continue
+            except Exception:
+                pass
+            parsed = parse_confirm(heard)
+            if parsed is not None:
+                self._event("voice_confirm", yes=parsed)
+                if not parsed:
+                    self._speak("خلاص، لغيت.")
+                return parsed
+            unclear += 1
+            self._event("voice_confirm_unclear", count=unclear)
+            if unclear >= 2:
+                break
+            self._speak("مش فاهم، قول تمام أو لأ.")
+            self.glow.set_state("listening")
+        # Timeout / repeated failure: dialog fallback once, else cancel.
+        if self.cfg.get("confirm_dialog_fallback", True) and \
+                not self.dry_run and sys.platform == "win32":
+            self._event("voice_confirm_dialog_fallback")
+            return self._confirm_dialog(plan, next_segment)
+        self._event("voice_confirm_timeout")
+        self._speak("خلاص، لغيت عشان مسمعتش تأكيد.")
+        return False
 
 
 # ------------------------------------------------------------ mic input ----
@@ -809,7 +930,14 @@ class TrayIcon:
         self.hwnd = user32.CreateWindowExW(
             0, "EgyptianVoiceAssistantTray", "Voice Assistant", 0,
             0, 0, 0, 0, None, None, hinstance, None)
-        icon = user32.LoadIconW(None, ctypes.cast(32512, wintypes.LPCWSTR))
+        # Beta3 el AI robot icon (assets/bta3-el-ai-icon.ico), default fallback.
+        icon = None
+        ico_path = ROOT / "assets" / "bta3-el-ai-icon.ico"
+        if ico_path.exists():
+            # LoadImageW: IMAGE_ICON=1, LR_LOADFROMFILE=0x10, 32px tray size.
+            icon = user32.LoadImageW(None, str(ico_path), 1, 32, 32, 0x10)
+        if not icon:
+            icon = user32.LoadIconW(None, ctypes.cast(32512, wintypes.LPCWSTR))
         nid = NOTIFYICONDATA()
         nid.cbSize = ctypes.sizeof(NOTIFYICONDATA)
         nid.hWnd = self.hwnd
@@ -838,6 +966,11 @@ def _single_instance() -> bool:
 
 
 def main(argv=None) -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     parser = argparse.ArgumentParser(description="Always-listening wake service")
     parser.add_argument("--mic", default=None,
                         help="microphone device (default: config mic_device)")
@@ -861,7 +994,7 @@ def main(argv=None) -> int:
         events = simulate(args.simulate, service)
         print(json.dumps({"model": model, "device": transcriber.device,
                           "load_s": load_s, "events": events},
-                         ensure_ascii=False, indent=2))
+                         ensure_ascii=True, indent=2))
         return 0
     if not _single_instance():
         return 0                      # already running: stay silent

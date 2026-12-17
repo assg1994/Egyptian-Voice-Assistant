@@ -76,8 +76,9 @@ def test_cli_ascii_summary():
     )
     assert out.returncode == 0, out.stderr
     assert "WAKE: yes" in out.stdout, out.stdout
-    assert "PLAN: search/yellow via rules" in out.stdout, out.stdout
-    assert "TARGET: https://www.google.com/search?q=" in out.stdout, out.stdout
+    # Ahmed: simple dollar question = direct spoken answer, no browser.
+    assert "PLAN: answer/green via direct-answer" in out.stdout, out.stdout
+    assert "TARGET: currency" in out.stdout, out.stdout
     assert "MODE: dry-run (nothing executed)" in out.stdout, out.stdout
     # Default output is ASCII-only: no reversed Arabic in Windows Terminal.
     assert out.stdout.isascii(), out.stdout

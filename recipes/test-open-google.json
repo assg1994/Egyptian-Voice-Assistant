@@ -1,0 +1,12 @@
+{
+  "command": "افتح جوجل",
+  "actions": [
+    {
+      "kind": "open_url",
+      "target": "https://www.google.com",
+      "value": "جوجل",
+      "risk": "yellow"
+    }
+  ],
+  "source": "rules"
+}

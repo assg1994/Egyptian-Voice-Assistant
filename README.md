@@ -83,7 +83,8 @@ Voice (faster-whisper, Egyptian prompt)
 
 - ✅ Working MVP, tested 2026-12-15 — see the [test report](docs/test-report-2026-12-15.md)
 - ⚠️ A supervised assistant, not a speed demon: browser actions run in ~0.1–0.2s once planned; voice/planning is the bottleneck (CPU transcription ~40s/clip on a modest CPU, far faster on a GPU laptop)
-- 🔜 Next: Windows desktop control, always-listening wake-word engine, vision model. The current wake hook detects «يا مساعد» in a transcript; it is not yet a low-power always-listening model.
+- ✅ Always-listening wake service: say «يا مساعد» with nothing open — ambient cloud glow, spoken answers for simple questions, Arabic confirm dialog, tray Pause/Quit. See [docs/wake-service.md](docs/wake-service.md)
+- 🔜 Next: Windows desktop control, vision model, custom low-power wake-word model trained on the owner's voice.
 
 ### 📄 License
 

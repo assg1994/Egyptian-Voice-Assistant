@@ -3,13 +3,47 @@
 import json, re, time, os
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from urllib.parse import quote_plus
+from urllib.parse import parse_qs, quote, quote_plus, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG = ROOT / "logs" / "actions.jsonl"
 RECIPES = ROOT / "recipes"
 KILL = ROOT / "STOP"          # kill switch: create this file to halt
-RED = re.compile(r"(ابعت|ارسل|احذف|امسح|ادفع|اشتري|باسورد|كلمة السر|send|delete|pay|buy|password)", re.I)
+
+# --- Risk classification (context-aware) -----------------------------------
+# Red = send/delete/pay/buy/transfer/publish/password/OTP family.  A red word
+# that is only the *object of inquiry* («ابحث عن طريقة حذف», «سعر الشراء كام؟»,
+# «ازاي ابعت ايميل؟») is a yellow search/question, not a red action.  A red
+# imperative directed at an object («ابعت الايميل», «دور على كذا وابعت
+# النتيجة», «ممكن تبعت...») stays red.  Delete verbs stay red even for
+# «امسح الشاشة» — ambiguous, and ambiguous defaults to the safe side.
+
+def _norm(text: str) -> str:
+    """Normalize Arabic for matching: strip diacritics/tatweel, unify letters."""
+    t = (text or "").lower()
+    t = re.sub(r"[ً-ٰٟـ]", "", t)          # harakat + tatweel
+    t = t.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+    t = t.replace("ى", "ي").replace("ة", "ه").replace("ؤ", "و").replace("ئ", "ي")
+    return " ".join(t.split())
+
+# Imperative red verbs (normalized spelling: حوّل -> حول, كلمة -> كلمه).
+_RED_IMPERATIVE_AR = (
+    "ابعت", "ارسل", "احذف", "امسح", "ادفع", "اشتري", "انشر",
+    "تبعت", "ترسل", "تحذف", "تمسح", "تدفع", "تشتري", "تنشر", "تحول",
+)
+# حوّل alone also means "about" («حول الموضوع»); only money-directed حوّل is red.
+_RED_TRANSFER_AR = re.compile(
+    r"حول\s+(?:فلوس|مبلغ|جنيه|دولار|يورو|لحساب|لي|لـ|ل\s|\d)")
+_RED_NOUN_AR = (
+    "ارسال", "حذف", "مسح", "دفع", "شراء", "تحويل", "نشر",
+    "باسورد", "كلمه السر", "كود التحقق", "رمز التحقق",
+)
+_RED_EN = re.compile(
+    r"\b(send|sending|delete|deleting|pay|paying|payment|buy|buying|purchase|"
+    r"transfer|transferring|publish|publishing|password|otp)\b")
+_RED_IMPERATIVE_EN = ("send", "delete", "pay", "buy", "transfer", "publish")
+_SENSITIVE = re.compile(r"(باسورد|كلمه السر|كود التحقق|رمز التحقق|\bpassword\b|\botp\b)")
+
 YELLOW = re.compile(r"(افتح|دور|ابحث|اكتب|اضغط|انقر|روح|شوفلي|هاتلي|قولي|كم سعر|كام سعر|بكام|سعر|اخبار|أخبار|طقس|open|search|type|click|go to)", re.I)
 # Explicit Egyptian search verbs: «دور على/عن», «ابحث عن», «شوفلي», «هاتلي»...
 SEARCH_VERB = re.compile(
@@ -21,6 +55,89 @@ QUESTION_INTENT = re.compile(
     r"^(?:كم|كام|بكام|ايه|إيه|امتى|امتي|فين|مين|ليه|ازاي|إزاي|هل|اخبار|أخبار|سعر|"
     r"طقس|حالة\s+الطقس|نتيجة|مواعيد|ميعاد|what|when|where|who|why|how|price\s+of)\b"
     r"|(?:سعر|بكام|اخبار|أخبار|طقس)\b", re.I)
+
+# Inquiry framing (normalized): search verb / question word at the start, or
+# price/how/method framing around the red word.
+_INQUIRY_START = re.compile(
+    r"^(?:دورلي|دور|ابحثلي|ابحث|شوفلي|هاتلي|اعرفلي|قولي|قول لي|كم|كام|بكام|ايه|"
+    r"امتي|فين|مين|ليه|ازاي|هل|اخبار|سعر|طقس|ما هي|ما هو|يعني ايه|طريقه|كيفيه|"
+    r"search|find|look up|how|what|when|where|who|why|price of)\b")
+_INQUIRY_FRAMING = re.compile(
+    r"(ازاي|طريقه|كيفيه|معني|يعني ايه|سعر|بكام|كام|كم|\bhow\b|\bprice\b)")
+_POLITENESS = re.compile(
+    r"^(?:يا مساعد|لو سمحت|من فضلك|please|ممكن)\s+")
+_REQUEST_BEFORE = re.compile(
+    r"(ممكن|عايزك|عاوزك|عايز|عاوز|لو سمحت|من فضلك|please)\s*$")
+
+
+def _red_positions(t: str) -> list:
+    """Start offsets of every red term in normalized text ``t``."""
+    positions = []
+    for term in _RED_IMPERATIVE_AR + _RED_NOUN_AR:
+        start = 0
+        while True:
+            i = t.find(term, start)
+            if i < 0:
+                break
+            positions.append(i)
+            start = i + len(term)
+    positions += [m.start() for m in _RED_TRANSFER_AR.finditer(t)]
+    positions += [m.start() for m in _RED_EN.finditer(t)]
+    return sorted(positions)
+
+
+def _imperative_positions(t: str) -> list:
+    positions = []
+    for term in _RED_IMPERATIVE_AR:
+        start = 0
+        while True:
+            i = t.find(term, start)
+            if i < 0:
+                break
+            positions.append(i)
+            start = i + len(term)
+    positions += [m.start() for m in _RED_TRANSFER_AR.finditer(t)]
+    for m in re.finditer(r"\b(" + "|".join(_RED_IMPERATIVE_EN) + r")\b", t):
+        positions.append(m.start())
+    return sorted(positions)
+
+
+def _is_imperative_red(t: str) -> bool:
+    """True when a red verb is an instruction directed at an object, as
+    opposed to the object of a question («ازاي ابعت ايميل؟» is not)."""
+    for pos in _imperative_positions(t):
+        before = t[:pos]
+        # Command-initial imperative (after wake word / politeness).
+        if not _POLITENESS.sub("", before).strip(" ،,"):
+            return True
+        # «... وابعت النتيجة» / «... ثم احذف» — a second directed clause.
+        if re.search(r"(?:^|\s)(?:و|ثم|وبعدين|بعدين|and|then)\s*$", before):
+            return True
+        if before.endswith("و") and (len(before) == 1 or before[-2] == " "):
+            return True  # attached conjunction: وابعت
+        # «ممكن تبعت» / «عايزك تحذف» / «please send» — a directed request,
+        # unless a how/method framing governs it («عايز اعرف ازاي ابعت»).
+        tail = " ".join(before.split()[-3:])
+        if _REQUEST_BEFORE.search(tail + " ") and not re.search(
+                r"(ازاي|طريقه|كيفيه|\bhow\b)", before):
+            return True
+    return False
+
+
+def _is_inquiry(t: str, red_positions: list) -> bool:
+    if _INQUIRY_START.search(t):
+        return True
+    first_red = red_positions[0] if red_positions else len(t)
+    if _INQUIRY_FRAMING.search(t[:first_red]):
+        return True
+    # Price question with the price word after the red noun: «الشراء بكام؟»
+    if re.search(r"(بكام|سعر)", t):
+        return True
+    if t.rstrip().endswith(("؟", "?")) and re.search(
+            r"(ايه|ازاي|كم|كام|هل|ليه|امتي|فين|\bhow\b|\bwhat\b)", t):
+        return True
+    return False
+
 
 @dataclass
 class Action:
@@ -36,9 +153,54 @@ class Plan:
     source: str = "rules"
 
 def classify(text: str) -> str:
-    if RED.search(text): return "red"
-    if YELLOW.search(text): return "yellow"
+    """Context-aware risk of a whole command / phrase."""
+    t = _norm(text)
+    red = _red_positions(t)
+    if red:
+        if _is_imperative_red(t):
+            return "red"
+        if _is_inquiry(t, red):
+            return "yellow"   # asking/searching *about* a red thing
+        return "red"          # red term, no clear inquiry framing: safe side
+    if YELLOW.search(text or ""):
+        return "yellow"
     return "green"
+
+_GREEN_KINDS = ("screenshot", "note", "wait")
+
+def classify_action(kind: str, target: str = "", value: str = "") -> str:
+    """Per-action risk from kind+target+value only (never the whole command).
+
+    screenshot/note/wait are green unless their content is red/sensitive;
+    unknown kinds default to yellow, never green.
+    """
+    kind = (kind or "").strip().lower()
+    target, value = target or "", value or ""
+    if kind == "note":
+        return "red" if classify(value or target) == "red" else "green"
+    if kind in ("screenshot", "wait"):
+        return "yellow" if _SENSITIVE.search(_norm(target + " " + value)) else "green"
+    if kind == "search":
+        query = value
+        if not query and target:
+            query = (parse_qs(urlparse(target).query).get("q") or [""])[0]
+        return "red" if classify(query) == "red" else "yellow"
+    if kind == "open_url":
+        scheme = urlparse(target).scheme.lower()
+        if scheme not in ("http", "https"):
+            return "red"      # javascript:/file:/data:/... never auto-open
+        return "red" if classify(value) == "red" else "yellow"
+    if kind == "type":
+        # Typing a password/OTP or a red imperative text is manual-only.
+        if _SENSITIVE.search(_norm(value)):
+            return "red"
+        return "red" if classify(value) == "red" else "yellow"
+    if kind == "click_text":
+        # Clicking «Send»/«حذف»/«ادفع» *is* the red act itself.
+        label = target or value
+        return "red" if classify(label) == "red" else "yellow"
+    # Unknown kind: yellow by default, red if its content is red.
+    return "red" if classify(target + " " + value) == "red" else "yellow"
 
 SITES = {"جوجل": "https://www.google.com", "يوتيوب": "https://www.youtube.com",
          "لينكدإن": "https://www.linkedin.com", "لينكد ان": "https://www.linkedin.com",
@@ -56,6 +218,18 @@ def plan_rules(command: str) -> Plan:
     """Deterministic Egyptian-Arabic/English intent planner (offline, free)."""
     c = command.strip()
     risk = classify(c)
+    # «موسي وصل لفين؟» / «آخر تقرير؟»: assistant-status bridge answers by
+    # voice from the Syncthing-synced status file, never a browser.
+    # (assistant_status.detect_status_intent excludes search/open verbs.)
+    try:
+        from .assistant_status import answer_status_query
+        spoken = answer_status_query(c)
+    except Exception:
+        spoken = None
+    if spoken:
+        return Plan(c, [Action("answer", "", spoken,
+                               "red" if risk == "red" else "green")],
+                    "assistant-status")
     m = SEARCH_VERB.search(c)
     if m and m.group(1).strip(" .؟?"):
         return Plan(c, [_search_action(m.group(1), risk)])
@@ -63,7 +237,8 @@ def plan_rules(command: str) -> Plan:
     if m:
         return Plan(c, [Action("open_url", m.group(0), "", risk)])
     if re.search(r"(سكرين|صورة الشاشة|screenshot)", c, re.I):
-        return Plan(c, [Action("screenshot", "", "", "green")])
+        # «خد سكرين» is green; «خد سكرين وابعتها» keeps the red manual gate.
+        return Plan(c, [Action("screenshot", "", "", "red" if risk == "red" else "green")])
     # «كم سعر الدولار النهارده؟» / «سعر الدولار اليوم» / «ايه اخبار الطقس»:
     # a spoken question is a search request, never an empty note.
     if QUESTION_INTENT.search(c) or (c.endswith(("؟", "?")) and len(c.split()) >= 2):
@@ -73,35 +248,179 @@ def plan_rules(command: str) -> Plan:
             return Plan(c, [Action("open_url", url, name, risk)])
     return Plan(c, [Action("note", "", c, risk)])
 
+# --- Strict LLM plan validation ---------------------------------------------
+ALLOWED_KINDS = ("open_url", "search", "type", "click_text", "screenshot",
+                 "wait", "note")
+MAX_PLAN_STEPS = 8
+MAX_TYPE_VALUE = 500
+MAX_CLICK_LABEL = 120
+MAX_SEARCH_VALUE = 300
+MAX_NOTE_VALUE = 500
+MAX_URL_LENGTH = 2048
+MAX_WAIT_SECONDS = 30.0
+_DANGEROUS_SCHEME = re.compile(
+    r"^(?:javascript|file|data|blob|about|chrome|vbscript|ftp|ws|wss)\s*:", re.I)
+
+
+def _valid_http_url(url: str) -> bool:
+    if not url or len(url) > MAX_URL_LENGTH or re.search(r"[\s\x00-\x1f]", url):
+        return False
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return False
+    if parsed.username or parsed.password:
+        return False  # never carry credentials inside a planned URL
+    host = parsed.hostname or ""
+    return host == "localhost" or "." in host
+
+
+def validate_plan_actions(data, command: str = "") -> list | None:
+    """Validate raw LLM plan JSON -> list[Action], or None if anything is off.
+
+    Strict on purpose: an invalid plan falls back to the rule planner rather
+    than executing a partially-trusted plan.  Risk is computed per action
+    from kind+target+value; any red action stays red (manual-only) in the
+    plan.  ``command`` is accepted for context/logging but deliberately does
+    not blanket-taint every action.
+    """
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("actions")
+    if not isinstance(raw, list) or not (1 <= len(raw) <= MAX_PLAN_STEPS):
+        return None
+    actions = []
+    for item in raw:
+        if not isinstance(item, dict):
+            return None
+        kind = item.get("kind")
+        target = item.get("target", "")
+        value = item.get("value", "")
+        if not isinstance(kind, str) or not isinstance(target, str) \
+                or not isinstance(value, str):
+            return None
+        kind = kind.strip().lower()
+        target, value = target.strip(), value.strip()
+        if kind not in ALLOWED_KINDS:
+            return None
+        if kind == "open_url":
+            if _DANGEROUS_SCHEME.match(target) or not _valid_http_url(target):
+                return None
+            if len(value) > MAX_CLICK_LABEL:
+                return None
+        elif kind == "search":
+            if _DANGEROUS_SCHEME.match(target):
+                return None
+            if len(value) > MAX_SEARCH_VALUE:
+                return None
+            if not _valid_http_url(target):
+                # Invalid/missing target: build the search URL from the query.
+                query = value or target
+                if not query or len(query) > MAX_SEARCH_VALUE:
+                    return None
+                value = query
+                target = "https://www.google.com/search?q=" + quote_plus(query)
+            elif not value:
+                value = (parse_qs(urlparse(target).query).get("q") or [""])[0]
+        elif kind == "type":
+            if not value or len(value) > MAX_TYPE_VALUE:
+                return None
+            if len(target) > MAX_CLICK_LABEL:
+                return None
+        elif kind == "click_text":
+            label = target or value
+            if not label or len(label) > MAX_CLICK_LABEL:
+                return None
+            target, value = label, value if target else ""
+        elif kind == "note":
+            if not (value or target) or len(value or target) > MAX_NOTE_VALUE:
+                return None
+            value = value or target
+            target = ""
+        elif kind == "wait":
+            try:
+                seconds = float(value or target or 1)
+            except (TypeError, ValueError):
+                return None
+            if not (0 <= seconds <= MAX_WAIT_SECONDS):
+                return None
+            target, value = "", str(seconds)
+        elif kind == "screenshot":
+            if len(target) > 260:
+                return None
+            value = ""
+        actions.append(Action(kind, target, value,
+                              classify_action(kind, target, value)))
+    return actions
+
+
 def plan_llm(command: str, cfg: dict) -> Plan | None:
-    """Optional planner: local Ollama qwen2.5:7b or Gemini free key from env.
+    """Optional planner: local Ollama or Gemini free key from env.
     Returns None on any failure -> caller falls back to rules."""
     import urllib.request
-    prompt = ("حوّل الأمر ده لخطة JSON بس: {\"actions\":[{\"kind\":\"open_url|search|type|click_text|note\","
+    cfg = cfg or {}
+    prompt = ("حوّل الأمر ده لخطة JSON بس: {\"actions\":[{\"kind\":"
+              "\"open_url|search|type|click_text|screenshot|wait|note\","
               "\"target\":\"\",\"value\":\"\"}]} من غير شرح. الأمر: " + command)
     try:
         if cfg.get("planner") == "ollama":
-            req = urllib.request.Request(cfg["ollama_url"] + "/api/generate",
-                data=json.dumps({"model": cfg["ollama_model"], "prompt": prompt, "stream": False}).encode(),
+            base = (cfg.get("ollama_url") or "http://localhost:11434").rstrip("/")
+            req = urllib.request.Request(base + "/api/generate",
+                data=json.dumps({"model": cfg.get("ollama_model") or "qwen2.5:7b",
+                                 "prompt": prompt, "stream": False}).encode(),
                 headers={"Content-Type": "application/json"})
             out = json.loads(urllib.request.urlopen(req, timeout=60).read())["response"]
         elif cfg.get("planner") == "gemini" and os.environ.get("GEMINI_API_KEY"):
+            model = cfg.get("gemini_model") or "gemini-2.5-flash"
+            # API key goes in the x-goog-api-key header, never in the URL
+            # (URLs end up in logs/proxies; headers do not).
             url = ("https://generativelanguage.googleapis.com/v1beta/models/"
-                   + cfg["gemini_model"] + ":generateContent?key=" + os.environ["GEMINI_API_KEY"])
+                   + quote(model, safe="") + ":generateContent")
             req = urllib.request.Request(url, data=json.dumps(
                 {"contents": [{"parts": [{"text": prompt}]}]}).encode(),
-                headers={"Content-Type": "application/json"})
+                headers={"Content-Type": "application/json",
+                         "x-goog-api-key": os.environ["GEMINI_API_KEY"]})
             out = json.loads(urllib.request.urlopen(req, timeout=60).read())["candidates"][0]["content"]["parts"][0]["text"]
         else:
             return None
-        data = json.loads(re.search(r"\{.*\}", out, re.S).group(0))
-        acts = [Action(a["kind"], a.get("target", ""), a.get("value", ""), classify(command))
-                for a in data["actions"]]
+        match = re.search(r"\{.*\}", out, re.S)
+        if not match:
+            return None
+        acts = validate_plan_actions(json.loads(match.group(0)), command)
+        if acts is None:
+            return None
         return Plan(command, acts, cfg["planner"])
     except Exception:
         return None
 
 def make_plan(command: str, cfg: dict) -> Plan:
+    """Direct spoken answers first (no browser), then LLM/rules.
+
+    Ahmed: simple things that do not need a browser are answered directly
+    by voice (dollar price, time, math, weather, «موسي وصل لفين؟»).
+    Browser search stays for explicit search/open or browsing questions.
+    """
+    cfg = cfg or {}
+    if cfg.get("direct_answers", True):
+        try:
+            from .assistant_status import answer_status_query
+            status_text = answer_status_query(command, cfg)
+            if status_text:
+                return Plan(command, [Action("answer", "", status_text, "green")],
+                            "assistant-status")
+        except Exception:
+            pass
+        try:
+            from .answers import answer_direct
+            direct = answer_direct(command)
+            if direct is not None:
+                return Plan(command, [Action("answer", direct.intent,
+                                             direct.text_ar, "green")],
+                            "direct-answer")
+        except Exception:
+            pass
     return plan_llm(command, cfg) or plan_rules(command)
 
 def confirm(action: Action, auto_yes: bool = False, input_fn=input) -> bool:
@@ -119,8 +438,9 @@ def confirm(action: Action, auto_yes: bool = False, input_fn=input) -> bool:
     print(f"YELLOW {action.kind} -> {action.target}")
     if auto_yes:
         print("   (auto-confirm for testing)"); return True
-    return input_fn("Type yes or tamam to execute, anything else cancels: ").strip().lower() in (
-        "تمام", "tamam", "ايوه", "أيوه", "yes")
+    answer = input_fn("Type yes or tamam to execute, anything else cancels: ")
+    answer = answer.strip().strip(".!؟?،,").lower()
+    return answer in ("تمام", "tamam", "ايوه", "أيوه", "ايوا", "أيوة", "yes")
 
 def log(event: dict):
     LOG.parent.mkdir(exist_ok=True)
@@ -129,7 +449,8 @@ def log(event: dict):
 
 def save_recipe(name: str, plan: Plan):
     RECIPES.mkdir(exist_ok=True)
-    p = RECIPES / (re.sub(r"[^\w\-]+", "_", name) + ".json")
+    safe = re.sub(r"[^\w\-]+", "_", name).strip("_") or "recipe"
+    p = RECIPES / (safe + ".json")
     p.write_text(json.dumps(asdict(plan), ensure_ascii=False, indent=2), encoding="utf-8")
     return p
 
@@ -150,13 +471,38 @@ def _resolve_recipe_target(target: str) -> str:
         return target
     return (ROOT / rel).resolve().as_uri()
 
+_RISK_ORDER = {"green": 0, "yellow": 1, "red": 2}
+
 def load_recipe(name: str) -> Plan:
-    d = json.loads((RECIPES / (name + ".json")).read_text(encoding="utf-8"))
+    """Load a recipe by bare name.  Path traversal is rejected outright:
+    no separators, no ``..``, no absolute/drive paths — recipes live in
+    RECIPES and nowhere else."""
+    if not isinstance(name, str) or not name.strip() \
+            or "/" in name or "\\" in name or ".." in name \
+            or "\x00" in name or ":" in name or name.strip().startswith("."):
+        raise ValueError(f"invalid recipe name: {name!r}")
+    path = (RECIPES / (name.strip() + ".json")).resolve()
+    if path.parent != RECIPES.resolve():
+        raise ValueError(f"invalid recipe name: {name!r}")
+    d = json.loads(path.read_text(encoding="utf-8"))
     actions = []
     for a in d["actions"]:
-        a = dict(a)
+        a = {k: a.get(k, "") for k in ("kind", "target", "value", "risk")}
+        a["risk"] = a["risk"] if a["risk"] in _RISK_ORDER else "yellow"
         if a.get("kind") in ("open_url", "search"):
             a["target"] = _resolve_recipe_target(a.get("target", ""))
+        # A stored risk can only be raised, never lowered, by re-classifying
+        # the action itself (a recipe claiming click «Send» is green is
+        # lying).  Exception: a recipe's local demo file:// target is a
+        # deliberate, user-saved local page — cap that at yellow instead of
+        # the red an LLM-planned file: target would get.
+        computed = classify_action(a["kind"], a["target"], a["value"])
+        if a["kind"] in ("open_url", "search") \
+                and a["target"].lower().startswith("file://") \
+                and computed == "red":
+            computed = "yellow"
+        if _RISK_ORDER[computed] > _RISK_ORDER[a["risk"]]:
+            a["risk"] = computed
         actions.append(Action(**a))
     return Plan(d["command"], actions, "recipe")
 

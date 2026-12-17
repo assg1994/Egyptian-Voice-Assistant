@@ -1,4 +1,7 @@
 playwright>=1.40
 faster-whisper>=1.0
-# Windows desktop only:
-# pyautogui pyperclip pywinauto
+numpy>=1.24
+# Windows desktop only (optional):
+# pyautogui pyperclip pywinauto pillow
+# Local Arabic TTS (optional, free): piper-tts + ar_JO-clartts-medium voice
+# System: ffmpeg (microphone capture + audio decode)

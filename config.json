@@ -1,7 +1,7 @@
 {
   "planner": "rules",
   "ollama_url": "http://localhost:11434",
-  "ollama_model": "qwen2.5:7b-instruct",
+  "ollama_model": "qwen2.5:7b",
   "gemini_model": "gemini-2.5-flash",
   "whisper_model": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
   "confirm_yellow": true,
@@ -22,5 +22,22 @@
   ],
   "wake_word_cooldown_seconds": 2.0,
   "overlay_enabled": true,
-  "overlay_thickness": 22
+  "overlay_thickness": 110,
+  "overlay_intensity": 0.9,
+  "overlay_speed": 1.0,
+  "wake_sensitivity": "balanced",
+  "mic_device": "Microphone Array (Realtek(R) Audio)",
+  "direct_answers": true,
+  "tts_backend": "piper",
+  "tts_online_enabled": false,
+  "hotwords_consent": false,
+  "recordings_max_age_days": 7,
+  "recordings_max_total_mb": 200,
+  "log_max_mb": 5,
+  "piper_bin": "D:\\muse-tools\\va-test\\venv\\Scripts\\piper.exe",
+  "piper_model": "D:\\muse-tools\\va-test\\piper\\ar_JO-clartts-medium.onnx",
+  "confirm_dialog_default": false,
+  "confirm_dialog_fallback": true,
+  "visual_direction": "B-beta3-el-ai",
+  "pill_enabled": true
 }

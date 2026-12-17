@@ -13,11 +13,19 @@ def test_safety():
     assert classify("ابعت الإيميل") == "red"
     assert classify("احذف الملف") == "red"
     assert classify("افتح يوتيوب") == "yellow"
-    # red never auto-yes; needs typed تمام
-    assert confirm(Action("note", risk="red"), auto_yes=True, input_fn=lambda _: "لأ") is False
-    assert confirm(Action("note", risk="red"), auto_yes=True, input_fn=lambda _: "تمام") is True
-    assert confirm(Action("open_url", risk="yellow"), auto_yes=True) is True
+    # red never executes, even with explicit confirmation or auto_yes
+    assert confirm(Action("note", risk="red"), auto_yes=True, input_fn=lambda _: "تمام") is False
+    assert confirm(Action("note", risk="red"), input_fn=lambda _: "yes") is False
+    # yellow needs explicit yes/tamam; a bare y or anything else cancels
+    assert confirm(Action("search", risk="yellow"), input_fn=lambda _: "yes") is True
+    assert confirm(Action("search", risk="yellow"), input_fn=lambda _: "tamam") is True
+    assert confirm(Action("search", risk="yellow"), input_fn=lambda _: "تمام") is True
+    assert confirm(Action("search", risk="yellow"), input_fn=lambda _: "y") is False
     assert confirm(Action("open_url", risk="yellow"), input_fn=lambda _: "لأ") is False
+    # browser must not launch before confirmation (lazy executor)
+    ex = BrowserExecutor(headless=False)
+    assert ex.browser is None and ex.page is None
+    ex.close()
     print("safety OK")
 
 def test_recipe():
