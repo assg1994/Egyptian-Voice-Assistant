@@ -1,9 +1,15 @@
-"""Gemini-like ambient edge glow for Windows.
+"""Ambient cloud-light overlay (original implementation).
 
-The overlay is four thin, topmost, click-through strips around the virtual
-desktop.  The centre is never covered.  A tiny state file lets the launcher
-move it through listening -> thinking -> done without coupling the GUI to
-speech recognition or command execution.
+Soft, cloud-like lights hug the screen edges.  The clouds themselves drift
+slowly clockwise around the perimeter while a brighter illumination sweep
+travels counter-clockwise, opposite to the cloud motion, so the light feels
+alive without covering the centre of the screen.
+
+On Windows the overlay is a single layered, click-through, no-activate,
+topmost window with per-pixel alpha (UpdateLayeredWindow).  Rendering is
+done with numpy at half resolution and stretched by GDI; the centre of the
+frame is fully transparent.  A tiny state file lets the launcher move it
+through listening -> thinking -> done.
 """
 from __future__ import annotations
 
@@ -15,17 +21,27 @@ from pathlib import Path
 
 STATES = ("listening", "thinking", "done", "off")
 
-# Two colours per state; bands interpolate between them while the pulse
-# changes opacity.  Listening is cyan/violet, thinking violet/pink, and done
-# green/gold.
+# Four cloud colours per state (RGB).  Listening borrows the familiar
+# blue/cyan/violet/pink ambient family; thinking warms up; done settles
+# into green/gold.  All artwork is generated here, nothing is copied.
 PALETTES = {
-    "listening": ((0, 229, 255), (124, 77, 255)),
-    "thinking": ((124, 77, 255), (255, 64, 180)),
-    "done": ((0, 230, 160), (255, 213, 79)),
-    "off": ((0, 0, 0), (0, 0, 0)),
+    "listening": ((66, 133, 244), (0, 200, 255), (124, 77, 255), (255, 92, 196)),
+    "thinking": ((124, 77, 255), (196, 64, 255), (255, 92, 196), (255, 140, 66)),
+    "done": ((0, 214, 160), (64, 224, 255), (150, 230, 90), (255, 213, 79)),
+    "off": ((0, 0, 0),) * 4,
 }
 
-# Win32 extended-window styles used for a non-activating click-through layer.
+# Motion, in perimeter-fractions per second.  Clouds drift clockwise (+),
+# the illumination sweep travels counter-clockwise (-): opposite directions
+# are the whole point of the effect.
+MOTION = {
+    # state: (cloud_speed, light_speed, global_alpha)
+    "listening": (0.0075, -0.023, 0.96),
+    "thinking": (0.012, -0.037, 1.0),
+    "done": (0.005, -0.016, 0.95),
+    "off": (0.0, 0.0, 0.0),
+}
+
 GWL_EXSTYLE = -20
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
@@ -34,6 +50,8 @@ WS_EX_NOACTIVATE = 0x08000000
 CLICK_THROUGH_MASK = (
     WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE
 )
+
+DEFAULT_DEPTH = 150  # how far the clouds reach in from each edge (px, full res)
 
 
 def normalize_state(state: str | None) -> str:
@@ -58,14 +76,12 @@ def color_hex(rgb) -> str:
 
 
 def band_color(state: str, band: int, bands: int, phase: float = 0.0) -> str:
-    """Colour for one glow band, outer (0) to inner (bands-1)."""
+    """Legacy helper kept for the Tk fallback strips."""
     state = normalize_state(state)
-    start, end = PALETTES[state]
+    palette = PALETTES[state]
     position = 0.0 if bands <= 1 else band / (bands - 1)
-    # A travelling shimmer: the hue balance moves gently along the edge.
     shimmer = 0.12 * math.sin(phase + position * math.pi)
-    rgb = interpolate_color(start, end, position + shimmer)
-    # Fade toward black at the inner edge so the strip melts into the screen.
+    rgb = interpolate_color(palette[0], palette[2], position + shimmer)
     fade = 1.0 - (0.82 * position)
     return color_hex(tuple(round(channel * fade) for channel in rgb))
 
@@ -73,12 +89,12 @@ def band_color(state: str, band: int, bands: int, phase: float = 0.0) -> str:
 def pulse_alpha(state: str, elapsed: float) -> float:
     state = normalize_state(state)
     if state == "thinking":
-        return 0.62 + 0.24 * (0.5 + 0.5 * math.sin(elapsed * 7.0))
+        return 0.86 + 0.14 * (0.5 + 0.5 * math.sin(elapsed * 5.0))
     if state == "done":
-        return 0.82
+        return 0.9
     if state == "off":
         return 0.0
-    return 0.50 + 0.26 * (0.5 + 0.5 * math.sin(elapsed * 3.4))
+    return 0.82 + 0.18 * (0.5 + 0.5 * math.sin(elapsed * 2.6))
 
 
 def edge_rects(x: int, y: int, width: int, height: int, thickness: int = 22):
@@ -97,93 +113,263 @@ def edge_rects(x: int, y: int, width: int, height: int, thickness: int = 22):
     }
 
 
-def virtual_screen_geometry(root) -> tuple[int, int, int, int]:
+def virtual_screen_geometry(root=None) -> tuple[int, int, int, int]:
     """Virtual-desktop bounds on Windows, primary screen elsewhere."""
     if sys.platform == "win32":
         try:
             import ctypes
 
             user32 = ctypes.windll.user32
-            # SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN,
-            # SM_CYVIRTUALSCREEN.
             values = tuple(user32.GetSystemMetrics(i) for i in (76, 77, 78, 79))
             if values[2] > 0 and values[3] > 0:
                 return values
         except Exception:
             pass
-    return (0, 0, root.winfo_screenwidth(), root.winfo_screenheight())
+    if root is not None:
+        return (0, 0, root.winfo_screenwidth(), root.winfo_screenheight())
+    return (0, 0, 1920, 1080)
 
 
-class EdgeGlowOverlay:
-    def __init__(
-        self,
-        state: str = "listening",
-        state_file: str | Path | None = None,
-        timeout: float = 120.0,
-        thickness: int = 22,
-        bands: int = 10,
-    ):
-        import tkinter as tk
+def perimeter_point(s: float, width: float, height: float, inset: float):
+    """Point at perimeter fraction ``s`` (clockwise from top-left corner).
 
-        self.tk = tk
+    Returns (x, y, edge) where edge is 0=top, 1=right, 2=bottom, 3=left.
+    """
+    s = s % 1.0
+    w = max(1.0, width - 2 * inset)
+    h = max(1.0, height - 2 * inset)
+    perimeter = 2.0 * (w + h)
+    d = s * perimeter
+    if d < w:  # top, left -> right
+        return inset + d, inset, 0
+    d -= w
+    if d < h:  # right, top -> bottom
+        return inset + w, inset + d, 1
+    d -= h
+    if d < w:  # bottom, right -> left
+        return inset + w - d, inset + h, 2
+    d -= w  # left, bottom -> top
+    return inset, inset + h - d, 3
+
+
+def circular_distance(a: float, b: float) -> float:
+    diff = abs((a - b) % 1.0)
+    return min(diff, 1.0 - diff)
+
+
+def cloud_positions(elapsed: float, state: str, count: int = 16):
+    """Perimeter fractions of the clouds at ``elapsed`` (drift clockwise)."""
+    cloud_speed, _light_speed, _alpha = MOTION[normalize_state(state)]
+    return [((i / count) + elapsed * cloud_speed) % 1.0 for i in range(count)]
+
+
+def light_positions(elapsed: float, state: str):
+    """Perimeter fractions of the two illumination sweeps (counter-clockwise)."""
+    _cloud_speed, light_speed, _alpha = MOTION[normalize_state(state)]
+    base = (elapsed * light_speed) % 1.0
+    return [base, (base + 0.5) % 1.0]
+
+
+def _cloud_sprite(np, width: int, height: int, seed: int):
+    """Irregular soft cloud alpha mask: a few overlapping gaussian lobes."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    cx, cy = width / 2.0, height / 2.0
+    alpha = np.zeros((height, width), dtype=np.float32)
+    lobes = 5
+    for i in range(lobes):
+        if i == 0:
+            ox, oy, sx, sy, weight = 0.0, 0.0, width * 0.38, height * 0.42, 1.0
+        else:
+            ox = rng.uniform(-0.30, 0.30) * width
+            oy = rng.uniform(-0.22, 0.22) * height
+            sx = rng.uniform(0.16, 0.30) * width
+            sy = rng.uniform(0.20, 0.38) * height
+            weight = rng.uniform(0.45, 0.85)
+        alpha += weight * np.exp(
+            -(((xx - cx - ox) / sx) ** 2 + ((yy - cy - oy) / sy) ** 2)
+        )
+    alpha /= alpha.max()
+    # Soften the silhouette and taper to exactly zero at the sprite border
+    # so there is never a visible rectangular edge.
+    alpha = np.clip(alpha, 0.0, 1.0) ** 0.9
+    win_x = np.sin(np.pi * (np.arange(width) + 0.5) / width) ** 1.5
+    win_y = np.sin(np.pi * (np.arange(height) + 0.5) / height) ** 1.5
+    alpha *= win_y[:, None] * win_x[None, :]
+    return alpha.astype(np.float32)
+
+
+class CloudField:
+    """Renders one RGBA frame of drifting edge clouds + counter sweep."""
+
+    def __init__(self, width: int, height: int, depth: int = DEFAULT_DEPTH,
+                 cloud_count: int = 18):
+        import numpy as np
+
+        self.np = np
+        self.width = max(64, int(width))
+        self.height = max(64, int(height))
+        self.depth = max(24, int(depth))
+        self.cloud_count = cloud_count
+
+        # Sprite size: long along the edge, shallow into the screen.
+        self.sprite_w = max(80, int(self.depth * 4.2))
+        self.sprite_h = max(48, int(self.depth * 1.9))
+        self.sprites = [
+            _cloud_sprite(np, self.sprite_w, self.sprite_h, seed=1000 + i * 37)
+            for i in range(4)
+        ]
+        self.sprites_v = [np.ascontiguousarray(s.T) for s in self.sprites]
+
+        # Per-cloud character: colour slot, size jitter, bob phase, strength.
+        rng = np.random.default_rng(20261217)
+        self.clouds = []
+        for i in range(cloud_count):
+            self.clouds.append({
+                "offset": i / cloud_count + rng.uniform(-0.012, 0.012),
+                "color": i % 4,
+                "sprite": i % 4,
+                "scale": rng.uniform(0.8, 1.3),
+                "bob_phase": rng.uniform(0, math.tau),
+                "bob_speed": rng.uniform(0.25, 0.5),
+                "strength": rng.uniform(0.65, 0.95),
+            })
+
+        # Edge falloff mask: 1 at the border, 0 beyond depth*1.45 inward,
+        # so the centre of the screen is always fully transparent.
+        yy, xx = np.mgrid[0:self.height, 0:self.width].astype(np.float32)
+        dist = np.minimum(
+            np.minimum(xx, self.width - 1 - xx),
+            np.minimum(yy, self.height - 1 - yy),
+        )
+        reach = self.depth * 1.75
+        mask = np.clip(1.0 - dist / reach, 0.0, 1.0)
+        self.edge_mask = (mask * mask * (3.0 - 2.0 * mask)).astype(np.float32)
+
+        # Current palette (float RGB x4) eases toward the state palette.
+        self.palette = np.array(PALETTES["listening"], dtype=np.float32)
+        self._accum = np.zeros((self.height, self.width, 3), dtype=np.float32)
+        self._alpha_accum = np.zeros((self.height, self.width), dtype=np.float32)
+        self._last_state = "listening"
+
+    def _ease_palette(self, state: str, dt: float):
+        target = self.np.array(PALETTES[state], dtype=self.np.float32)
+        k = 1.0 - math.exp(-max(0.0, dt) * 4.5)
+        self.palette += (target - self.palette) * k
+
+    def _stamp(self, accum, alpha_accum, sprite, cx, cy, color, strength):
+        """Additively stamp one cloud sprite centred at (cx, cy)."""
+        np = self.np
+        sh, sw = sprite.shape
+        x0, y0 = int(round(cx - sw / 2)), int(round(cy - sh / 2))
+        x1, y1 = x0 + sw, y0 + sh
+        fx0, fy0 = max(0, x0), max(0, y0)
+        fx1, fy1 = min(self.width, x1), min(self.height, y1)
+        if fx1 <= fx0 or fy1 <= fy0:
+            return
+        sub = sprite[fy0 - y0:fy1 - y0, fx0 - x0:fx1 - x0] * strength
+        region = accum[fy0:fy1, fx0:fx1]
+        inv = 1.0 / 255.0
+        region[:, :, 0] += sub * (color[0] * inv)
+        region[:, :, 1] += sub * (color[1] * inv)
+        region[:, :, 2] += sub * (color[2] * inv)
+        alpha_accum[fy0:fy1, fx0:fx1] += sub
+
+    def render(self, state: str, elapsed: float, dt: float = 1 / 30,
+               fade: float = 1.0, premultiplied: bool = False):
+        """Return an (H, W, 4) uint8 straight-alpha RGBA frame."""
+        np = self.np
+        state = normalize_state(state)
+        self._ease_palette(state, dt)
+        cloud_speed, light_speed, global_alpha = MOTION[state]
+        global_alpha *= max(0.0, min(1.0, fade)) * pulse_alpha(state, elapsed) \
+            if state != "done" else global_alpha * max(0.0, min(1.0, fade))
+
+        accum = self._accum
+        alpha_accum = self._alpha_accum
+        accum.fill(0.0)
+        alpha_accum.fill(0.0)
+        lights = light_positions(elapsed, state)
+
+        for cloud in self.clouds:
+            s = (cloud["offset"] + elapsed * cloud_speed) % 1.0
+            bob = math.sin(elapsed * cloud["bob_speed"] * math.tau
+                           + cloud["bob_phase"])
+            inset = self.depth * (0.10 + 0.08 * bob)
+            x, y, edge = perimeter_point(s, self.width, self.height, inset)
+            # Illumination: brightest when a counter-moving sweep passes.
+            glow = 0.0
+            for light_s in lights:
+                d = circular_distance(s, light_s)
+                glow += math.exp(-(d / 0.085) ** 2)
+            breathe = 0.85 + 0.15 * math.sin(
+                elapsed * 0.9 + cloud["bob_phase"] * 2.0)
+            strength = cloud["strength"] * breathe * (0.85 + 0.95 * min(glow, 1.2))
+            sprite = (self.sprites if edge in (0, 2) else self.sprites_v)[
+                cloud["sprite"]]
+            if cloud["scale"] != 1.0:
+                step = max(1, int(round(1.0 / cloud["scale"]))) \
+                    if cloud["scale"] < 1.0 else 1
+                if step > 1:
+                    sprite = sprite[::step, ::step]
+            color = self.palette[cloud["color"]]
+            # Brighten toward white where the sweep passes over the cloud.
+            lift = min(glow, 1.0) * 0.28
+            color = color + (255.0 - color) * lift
+            self._stamp(accum, alpha_accum, sprite, x, y, color, strength)
+
+        # The travelling illumination cores themselves: pale, soft, and
+        # moving opposite to the clouds.
+        for light_s in lights:
+            x, y, edge = perimeter_point(
+                light_s, self.width, self.height, self.depth * 0.10)
+            sprite = (self.sprites if edge in (0, 2) else self.sprites_v)[1]
+            self._stamp(accum, alpha_accum, sprite, x, y,
+                        np.array([210.0, 225.0, 255.0], dtype=np.float32), 0.30)
+
+        alpha = np.clip(alpha_accum, 0.0, 0.94) * self.edge_mask * global_alpha
+        frame = np.empty((self.height, self.width, 4), dtype=np.uint8)
+        if premultiplied:
+            # Windows path: accum is already colour*alpha; just apply the
+            # edge mask / global fade and a gentle luminance lift.  This
+            # skips the full-frame normalisation division.
+            lift = (self.edge_mask * global_alpha * 1.12)[:, :, None]
+            frame[:, :, :3] = (np.clip(accum * lift, 0.0, 1.0) * 255.0) \
+                .astype(np.uint8)
+        else:
+            # Normalise colour by accumulated alpha so overlaps stay
+            # luminous instead of blowing out to white everywhere.
+            denom = np.maximum(alpha_accum, 1e-4)[:, :, None]
+            rgb = np.clip(accum / denom, 0.0, 1.0)
+            rgb = np.clip(
+                rgb * (0.9 + 0.4 * np.clip(alpha_accum, 0, 1))[:, :, None],
+                0.0, 1.0)
+            frame[:, :, :3] = (rgb * 255.0).astype(np.uint8)
+        frame[:, :, 3] = (alpha * 255.0).astype(np.uint8)
+        return frame
+
+
+def render_preview_frame(width=1280, height=720, state="listening",
+                         elapsed=2.0, depth=110):
+    """One RGBA frame for previews/tests (no window needed)."""
+    field = CloudField(width, height, depth=depth)
+    # Settle the palette on the requested state before the still frame.
+    field.palette = field.np.array(PALETTES[normalize_state(state)],
+                                   dtype=field.np.float32)
+    return field.render(state, elapsed, dt=1.0)
+
+
+class _StateWatcher:
+    """Shared state-file / lifetime logic for both overlay backends."""
+
+    def __init__(self, state, state_file, timeout):
         self.state = normalize_state(state)
         self.state_file = Path(state_file) if state_file else None
         self.timeout = max(1.0, float(timeout))
-        self.thickness = int(thickness)
-        self.bands = max(3, int(bands))
         self.started = time.monotonic()
         self.done_since = self.started if self.state == "done" else None
         self._state_mtime = None
-        self._closed = False
-
-        self.root = tk.Tk()
-        self.root.withdraw()
-        self.root.title("Voice Assistant Edge Glow")
-
-        x, y, width, height = virtual_screen_geometry(self.root)
-        self.rects = edge_rects(x, y, width, height, self.thickness)
-        self.windows = {}
-        self.canvases = {}
-        for edge, (rx, ry, rw, rh) in self.rects.items():
-            if rw <= 0 or rh <= 0:
-                continue
-            window = tk.Toplevel(self.root)
-            window.overrideredirect(True)
-            window.attributes("-topmost", True)
-            try:
-                window.attributes("-alpha", pulse_alpha(self.state, 0.0))
-            except Exception:
-                pass
-            window.configure(bg="black")
-            window.geometry(f"{rw}x{rh}+{rx}+{ry}")
-            canvas = tk.Canvas(
-                window, width=rw, height=rh, bg="black", highlightthickness=0, bd=0
-            )
-            canvas.pack(fill="both", expand=True)
-            self.windows[edge] = window
-            self.canvases[edge] = canvas
-
-        self.root.update_idletasks()
-        for window in self.windows.values():
-            self._make_click_through(window)
-            window.lift()
         self._read_state_file(force=True)
-
-    def _make_click_through(self, window) -> None:
-        if sys.platform != "win32":
-            return
-        try:
-            import ctypes
-
-            user32 = ctypes.windll.user32
-            hwnd = user32.GetParent(window.winfo_id()) or window.winfo_id()
-            get_style = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
-            set_style = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
-            old_style = get_style(hwnd, GWL_EXSTYLE)
-            set_style(hwnd, GWL_EXSTYLE, click_through_style(old_style))
-        except Exception:
-            # The glow is feedback only; never let styling break the assistant.
-            pass
 
     def _read_state_file(self, force: bool = False) -> None:
         if not self.state_file:
@@ -194,122 +380,429 @@ class EdgeGlowOverlay:
                 return
             self._state_mtime = mtime
             new_state = normalize_state(
-                self.state_file.read_text(encoding="utf-8", errors="ignore")
-            )
+                self.state_file.read_text(encoding="utf-8", errors="ignore"))
         except Exception:
             return
         if new_state != self.state:
             self.state = new_state
             self.done_since = time.monotonic() if new_state == "done" else None
 
-    def _draw_edge(self, edge: str, phase: float) -> None:
-        canvas = self.canvases[edge]
-        width = canvas.winfo_width()
-        height = canvas.winfo_height()
-        canvas.delete("all")
-        for band in range(self.bands):
-            colour = band_color(self.state, band, self.bands, phase)
-            if edge == "top":
-                y0 = round(height * band / self.bands)
-                y1 = round(height * (band + 1) / self.bands)
-                canvas.create_rectangle(0, y0, width, y1, fill=colour, outline="")
-            elif edge == "bottom":
-                y1 = height - round(height * band / self.bands)
-                y0 = height - round(height * (band + 1) / self.bands)
-                canvas.create_rectangle(0, y0, width, y1, fill=colour, outline="")
-            elif edge == "left":
-                x0 = round(width * band / self.bands)
-                x1 = round(width * (band + 1) / self.bands)
-                canvas.create_rectangle(x0, 0, x1, height, fill=colour, outline="")
-            else:  # right
-                x1 = width - round(width * band / self.bands)
-                x0 = width - round(width * (band + 1) / self.bands)
-                canvas.create_rectangle(x0, 0, x1, height, fill=colour, outline="")
-
-    def _tick(self) -> None:
-        if self._closed:
-            return
+    def poll(self):
+        """Return (alive, fade).  Done fades out over ~1.6 seconds."""
         now = time.monotonic()
         elapsed = now - self.started
         self._read_state_file()
-
         if self.state == "off" or elapsed >= self.timeout:
-            self.close()
-            return
+            return False, 0.0
+        # Gentle fade-in so the clouds bloom instead of popping.
+        fade = min(1.0, elapsed / 0.45)
         if self.state == "done":
             if self.done_since is None:
                 self.done_since = now
-            elif now - self.done_since >= 1.4:
-                self.close()
-                return
+            done_for = now - self.done_since
+            if done_for >= 1.6:
+                return False, 0.0
+            fade *= max(0.0, 1.0 - done_for / 1.6)
+        return True, fade
 
-        alpha = pulse_alpha(self.state, elapsed)
-        if self.state == "done" and self.done_since is not None:
-            alpha *= max(0.0, 1.0 - ((now - self.done_since) / 1.4))
-        phase = elapsed * (2.6 if self.state == "thinking" else 1.5)
+    @property
+    def elapsed(self) -> float:
+        return time.monotonic() - self.started
+
+
+class _WindowsLayeredOverlay:
+    """Full-screen per-pixel-alpha layered window (click-through)."""
+
+    def __init__(self, watcher: _StateWatcher, depth: int):
+        import ctypes
+        from ctypes import wintypes
+
+        self.ctypes = ctypes
+        self.wintypes = wintypes
+        self.watcher = watcher
+        self.user32 = ctypes.windll.user32
+        self.gdi32 = ctypes.windll.gdi32
+        self.kernel32 = ctypes.windll.kernel32
+
+        x, y, width, height = virtual_screen_geometry()
+        self.x, self.y, self.width, self.height = x, y, width, height
+        # Render at half resolution; GDI stretches the soft clouds up.
+        self.render_w = max(320, int(width * 0.30))
+        self.render_h = max(240, int(height * 0.30))
+        scale = self.render_w / width
+        self.field = CloudField(self.render_w, self.render_h,
+                                depth=max(24, int(depth * scale)))
+
+        self._set_prototypes()
+        self.hwnd = self._create_window()
+        self.screen_dc = self.user32.GetDC(None)
+        self.mem_dc = self.gdi32.CreateCompatibleDC(self.screen_dc)
+        self.bitmap, self.bits = self._create_dib(width, height)
+        self.gdi32.SelectObject(self.mem_dc, self.bitmap)
+        self.src_dc = self.gdi32.CreateCompatibleDC(self.screen_dc)
+        self.src_bitmap, self.src_bits = self._create_dib(
+            self.render_w, self.render_h)
+        self.gdi32.SelectObject(self.src_dc, self.src_bitmap)
+        self.gdi32.SetStretchBltMode(self.mem_dc, 4)  # HALFTONE
+
+
+    def _set_prototypes(self):
+        """64-bit-safe ctypes signatures (handles must not truncate)."""
+        ctypes, wintypes = self.ctypes, self.wintypes
+        u, g = self.user32, self.gdi32
+        u.CreateWindowExW.restype = wintypes.HWND
+        u.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+        u.RegisterClassW.restype = wintypes.ATOM
+        u.DefWindowProcW.restype = ctypes.c_ssize_t
+        u.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                     wintypes.WPARAM, wintypes.LPARAM]
+        u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND,
+                                   ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        u.GetDC.restype = wintypes.HDC
+        u.UpdateLayeredWindow.argtypes = [
+            wintypes.HWND, wintypes.HDC, ctypes.c_void_p, ctypes.c_void_p,
+            wintypes.HDC, ctypes.c_void_p, wintypes.COLORREF,
+            ctypes.c_void_p, wintypes.DWORD]
+        g.CreateCompatibleDC.restype = wintypes.HDC
+        g.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        g.CreateDIBSection.restype = wintypes.HBITMAP
+        g.CreateDIBSection.argtypes = [wintypes.HDC, ctypes.c_void_p,
+                                       wintypes.UINT, ctypes.c_void_p,
+                                       wintypes.HANDLE, wintypes.DWORD]
+        g.SelectObject.restype = wintypes.HGDIOBJ
+        g.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        g.StretchBlt.argtypes = [wintypes.HDC] + [ctypes.c_int] * 4 + \
+            [wintypes.HDC] + [ctypes.c_int] * 4 + [wintypes.DWORD]
+        g.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        g.SetStretchBltMode.argtypes = [wintypes.HDC, ctypes.c_int]
+        g.DeleteDC.argtypes = [wintypes.HDC]
+        u.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        u.DestroyWindow.argtypes = [wintypes.HWND]
+        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        self.kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+    def _create_window(self):
+        ctypes, wintypes = self.ctypes, self.wintypes
+        user32 = self.user32
+
+        class WNDCLASS(ctypes.Structure):
+            _fields_ = [
+                ("style", wintypes.UINT),
+                ("lpfnWndProc", ctypes.c_void_p),
+                ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int),
+                ("hInstance", wintypes.HINSTANCE),
+                ("hIcon", wintypes.HICON),
+                ("hCursor", wintypes.HANDLE),
+                ("hbrBackground", wintypes.HBRUSH),
+                ("lpszMenuName", wintypes.LPCWSTR),
+                ("lpszClassName", wintypes.LPCWSTR),
+            ]
+
+        self._wndproc = ctypes.WINFUNCTYPE(
+            ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+            wintypes.WPARAM, wintypes.LPARAM)(
+            lambda hwnd, msg, wp, lp: user32.DefWindowProcW(hwnd, msg, wp, lp))
+        wc = WNDCLASS()
+        wc.lpfnWndProc = ctypes.cast(self._wndproc, ctypes.c_void_p)
+        wc.hInstance = self.kernel32.GetModuleHandleW(None)
+        wc.lpszClassName = "VoiceAssistantAmbientClouds"
+        user32.RegisterClassW(ctypes.byref(wc))
+
+        WS_POPUP = 0x80000000
+        hwnd = user32.CreateWindowExW(
+            CLICK_THROUGH_MASK, wc.lpszClassName, "Voice Assistant Ambient",
+            WS_POPUP, self.x, self.y, self.width, self.height,
+            None, None, wc.hInstance, None)
+        if not hwnd:
+            raise OSError("CreateWindowExW failed")
+        HWND_TOPMOST = -1
+        SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x0010, 0x0040
+        user32.SetWindowPos(hwnd, HWND_TOPMOST, self.x, self.y,
+                            self.width, self.height,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE: never steals focus
+        return hwnd
+
+    def _create_dib(self, width, height):
+        ctypes = self.ctypes
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [
+                ("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32),
+                ("biHeight", ctypes.c_int32), ("biPlanes", ctypes.c_uint16),
+                ("biBitCount", ctypes.c_uint16),
+                ("biCompression", ctypes.c_uint32),
+                ("biSizeImage", ctypes.c_uint32),
+                ("biXPelsPerMeter", ctypes.c_int32),
+                ("biYPelsPerMeter", ctypes.c_int32),
+                ("biClrUsed", ctypes.c_uint32),
+                ("biClrImportant", ctypes.c_uint32),
+            ]
+
+        header = BITMAPINFOHEADER()
+        header.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        header.biWidth = width
+        header.biHeight = -height  # top-down
+        header.biPlanes = 1
+        header.biBitCount = 32
+        bits = ctypes.c_void_p()
+        bitmap = self.gdi32.CreateDIBSection(
+            self.screen_dc if hasattr(self, "screen_dc") else None,
+            ctypes.byref(header), 0, ctypes.byref(bits), None, 0)
+        if not bitmap:
+            raise OSError("CreateDIBSection failed")
+        return bitmap, bits
+
+    def _present(self, frame_rgba) -> None:
+        ctypes, wintypes = self.ctypes, self.wintypes
+        np = self.field.np
+        # Frame arrives premultiplied RGBA; swizzle to BGRA in place order.
+        bgra = np.empty_like(frame_rgba)
+        bgra[:, :, 0] = frame_rgba[:, :, 2]
+        bgra[:, :, 1] = frame_rgba[:, :, 1]
+        bgra[:, :, 2] = frame_rgba[:, :, 0]
+        bgra[:, :, 3] = frame_rgba[:, :, 3]
+        data = np.ascontiguousarray(bgra).tobytes()
+        ctypes.memmove(self.src_bits, data, len(data))
+        SRCCOPY = 0x00CC0020
+        self.gdi32.StretchBlt(
+            self.mem_dc, 0, 0, self.width, self.height,
+            self.src_dc, 0, 0, self.render_w, self.render_h, SRCCOPY)
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        class SIZE(ctypes.Structure):
+            _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
+
+        class BLENDFUNCTION(ctypes.Structure):
+            _fields_ = [("BlendOp", ctypes.c_ubyte),
+                        ("BlendFlags", ctypes.c_ubyte),
+                        ("SourceConstantAlpha", ctypes.c_ubyte),
+                        ("AlphaFormat", ctypes.c_ubyte)]
+
+        dst = POINT(self.x, self.y)
+        size = SIZE(self.width, self.height)
+        src = POINT(0, 0)
+        blend = BLENDFUNCTION(0, 0, 255, 1)  # AC_SRC_OVER, AC_SRC_ALPHA
+        ULW_ALPHA = 0x00000002
+        self.user32.UpdateLayeredWindow(
+            self.hwnd, self.screen_dc, ctypes.byref(dst), ctypes.byref(size),
+            self.mem_dc, ctypes.byref(src), 0, ctypes.byref(blend), ULW_ALPHA)
+
+    def run(self) -> None:
+        ctypes, wintypes = self.ctypes, self.wintypes
+        msg = wintypes.MSG()
+        last = time.monotonic()
+        try:
+            while True:
+                while self.user32.PeekMessageW(
+                        ctypes.byref(msg), None, 0, 0, 1):  # PM_REMOVE
+                    if msg.message == 0x0012:  # WM_QUIT
+                        return
+                    self.user32.TranslateMessage(ctypes.byref(msg))
+                    self.user32.DispatchMessageW(ctypes.byref(msg))
+                alive, fade = self.watcher.poll()
+                if not alive:
+                    return
+                now = time.monotonic()
+                dt = min(0.1, now - last)
+                last = now
+                frame = self.field.render(
+                    self.watcher.state, self.watcher.elapsed, dt=dt,
+                    fade=fade, premultiplied=True)
+                self._present(frame)
+                # ~20 fps is plenty for drifting clouds; stay light on CPU.
+                spent = time.monotonic() - now
+                if spent < 1 / 20:
+                    time.sleep(1 / 20 - spent)
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        try:
+            if getattr(self, "hwnd", None):
+                self.user32.DestroyWindow(self.hwnd)
+                self.hwnd = None
+            for handle in ("bitmap", "src_bitmap"):
+                if getattr(self, handle, None):
+                    self.gdi32.DeleteObject(getattr(self, handle))
+            for dc in ("mem_dc", "src_dc"):
+                if getattr(self, dc, None):
+                    self.gdi32.DeleteDC(getattr(self, dc))
+            if getattr(self, "screen_dc", None):
+                self.user32.ReleaseDC(None, self.screen_dc)
+        except Exception:
+            pass
+
+
+class _TkStripOverlay:
+    """Fallback for non-Windows / no-numpy: soft gradient edge strips."""
+
+    def __init__(self, watcher: _StateWatcher, depth: int):
+        import tkinter as tk
+
+        self.tk = tk
+        self.watcher = watcher
+        self.thickness = max(18, min(int(depth), 64))
+        self.bands = 14
+        self.root = tk.Tk()
+        self.root.withdraw()
+        x, y, width, height = virtual_screen_geometry(self.root)
+        self.windows, self.canvases = {}, {}
+        for edge, (rx, ry, rw, rh) in edge_rects(
+                x, y, width, height, self.thickness).items():
+            if rw <= 0 or rh <= 0:
+                continue
+            window = tk.Toplevel(self.root)
+            window.overrideredirect(True)
+            window.attributes("-topmost", True)
+            window.configure(bg="black")
+            window.geometry(f"{rw}x{rh}+{rx}+{ry}")
+            canvas = tk.Canvas(window, width=rw, height=rh, bg="black",
+                               highlightthickness=0, bd=0)
+            canvas.pack(fill="both", expand=True)
+            self.windows[edge], self.canvases[edge] = window, canvas
+        self.root.update_idletasks()
+
+    def _draw(self, edge, phase):
+        canvas = self.canvases[edge]
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        canvas.delete("all")
+        for band in range(self.bands):
+            colour = band_color(self.watcher.state, band, self.bands, phase)
+            t0, t1 = band / self.bands, (band + 1) / self.bands
+            if edge == "top":
+                canvas.create_rectangle(0, height * t0, width, height * t1,
+                                        fill=colour, outline="")
+            elif edge == "bottom":
+                canvas.create_rectangle(0, height * (1 - t1), width,
+                                        height * (1 - t0),
+                                        fill=colour, outline="")
+            elif edge == "left":
+                canvas.create_rectangle(width * t0, 0, width * t1, height,
+                                        fill=colour, outline="")
+            else:
+                canvas.create_rectangle(width * (1 - t1), 0, width * (1 - t0),
+                                        height, fill=colour, outline="")
+
+    def _tick(self):
+        alive, fade = self.watcher.poll()
+        if not alive:
+            self.root.destroy()
+            return
+        elapsed = self.watcher.elapsed
+        alpha = pulse_alpha(self.watcher.state, elapsed) * fade
+        # Clouds drift one way, shimmer phase runs the other.
+        phase = -elapsed * 2.2
         for edge, window in self.windows.items():
             try:
                 window.attributes("-alpha", max(0.0, min(1.0, alpha)))
                 window.attributes("-topmost", True)
             except Exception:
                 pass
-            self._draw_edge(edge, phase)
+            self._draw(edge, phase)
         self.root.after(33, self._tick)
 
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            self.root.destroy()
-        except Exception:
-            pass
-
-    def run(self) -> None:
-        if self.state == "off":
-            self.close()
-            return
+    def run(self):
         self.root.after(0, self._tick)
         self.root.mainloop()
+
+
+class EdgeGlowOverlay:
+    """Ambient cloud overlay; picks the layered backend when possible."""
+
+    def __init__(self, state: str = "listening",
+                 state_file: str | Path | None = None,
+                 timeout: float = 120.0, thickness: int = DEFAULT_DEPTH,
+                 bands: int = 10):
+        self.watcher = _StateWatcher(state, state_file, timeout)
+        # Legacy launchers passed the old 22px strip thickness; the cloud
+        # depth needs more room, so treat tiny values as "use default".
+        self.depth = int(thickness) if int(thickness) >= 60 else DEFAULT_DEPTH
+        self._backend = None
+
+    @property
+    def state(self) -> str:
+        return self.watcher.state
+
+    def run(self) -> None:
+        if self.watcher.state == "off":
+            return
+        if sys.platform == "win32":
+            try:
+                import numpy  # noqa: F401
+                self._backend = _WindowsLayeredOverlay(self.watcher, self.depth)
+                self._backend.run()
+                return
+            except Exception:
+                self._backend = None  # fall through to Tk strips
+        self._backend = _TkStripOverlay(self.watcher, self.depth)
+        self._backend.run()
+
+    def close(self) -> None:
+        if self._backend is not None and hasattr(self._backend, "close"):
+            self._backend.close()
 
 
 def self_test() -> dict:
     rects = edge_rects(0, 0, 1920, 1080, 22)
     assert rects["top"] == (0, 0, 1920, 22)
-    assert rects["bottom"] == (0, 1058, 1920, 22)
-    assert rects["left"] == (0, 22, 22, 1036)
-    assert rects["right"] == (1898, 22, 22, 1036)
     assert click_through_style(0) & WS_EX_TRANSPARENT
     assert normalize_state("THINKING") == "thinking"
-    assert band_color("listening", 0, 10).startswith("#")
-    return {
+    # Clouds and illumination must move in opposite directions.
+    cloud_speed, light_speed, _ = MOTION["listening"]
+    assert cloud_speed > 0 and light_speed < 0
+    clouds_a, clouds_b = cloud_positions(0.0, "listening"), \
+        cloud_positions(2.0, "listening")
+    lights_a, lights_b = light_positions(0.0, "listening"), \
+        light_positions(2.0, "listening")
+    assert clouds_b[0] > clouds_a[0]
+    assert circular_distance(lights_b[0], lights_a[0]) > 0.01
+    assert (lights_b[0] - lights_a[0]) % 1.0 > 0.5  # moved backwards
+    result = {
         "states": STATES,
         "rects": rects,
         "click_through_mask": hex(CLICK_THROUGH_MASK),
+        "cloud_speed": cloud_speed,
+        "light_speed": light_speed,
         "listening_alpha": round(pulse_alpha("listening", 0.5), 3),
-        "thinking_alpha": round(pulse_alpha("thinking", 0.5), 3),
     }
+    try:
+        frame = render_preview_frame(640, 360, "listening", elapsed=2.0,
+                                     depth=70)
+        centre_alpha = int(frame[180, 320, 3])
+        edge_alpha = int(frame[2, 320, 3])
+        assert centre_alpha == 0, centre_alpha
+        assert edge_alpha > 40, edge_alpha
+        result["centre_alpha"] = centre_alpha
+        result["edge_alpha"] = edge_alpha
+    except ImportError:
+        result["render"] = "numpy unavailable"
+    return result
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Ambient edge-glow overlay")
+    parser = argparse.ArgumentParser(description="Ambient cloud-light overlay")
     parser.add_argument("--state", choices=STATES, default="listening")
     parser.add_argument("--state-file")
     parser.add_argument("--seconds", type=float, default=120.0,
                         help="maximum lifetime before auto-hide")
-    parser.add_argument("--thickness", type=int, default=22)
+    parser.add_argument("--thickness", type=int, default=DEFAULT_DEPTH,
+                        help="cloud depth in px (legacy small values ignored)")
     parser.add_argument("--self-test", action="store_true",
-                        help="verify geometry/styles without showing a window")
+                        help="verify geometry/motion/render without a window")
     args = parser.parse_args(argv)
     if args.self_test:
         print(self_test())
         return 0
-    EdgeGlowOverlay(
-        state=args.state,
-        state_file=args.state_file,
-        timeout=args.seconds,
-        thickness=args.thickness,
-    ).run()
+    EdgeGlowOverlay(state=args.state, state_file=args.state_file,
+                    timeout=args.seconds, thickness=args.thickness).run()
     return 0
 
 

@@ -3,13 +3,18 @@ import sys
 sys.path.insert(0, ".")
 
 from voice_assistant.overlay import (
+    MOTION,
     WS_EX_NOACTIVATE,
     WS_EX_TRANSPARENT,
     band_color,
+    circular_distance,
     click_through_style,
+    cloud_positions,
     edge_rects,
+    light_positions,
     normalize_state,
     pulse_alpha,
+    render_preview_frame,
     self_test,
 )
 from voice_assistant.wake import WakeWordDetector, detect_wake_word, normalize_text
@@ -61,9 +66,35 @@ def test_overlay_geometry_and_click_through_style():
     assert self_test()["rects"]["top"] == (0, 0, 1920, 22)
 
 
+def test_clouds_and_illumination_move_in_opposite_directions():
+    for state in ("listening", "thinking", "done"):
+        cloud_speed, light_speed, _ = MOTION[state]
+        assert cloud_speed > 0, state
+        assert light_speed < 0, state
+    clouds = cloud_positions(2.0, "listening")
+    clouds_later = cloud_positions(4.0, "listening")
+    assert clouds_later[0] > clouds[0]  # clockwise drift
+    lights = light_positions(2.0, "listening")
+    lights_later = light_positions(4.0, "listening")
+    # Counter-clockwise: the wrapped delta is negative.
+    assert (lights_later[0] - lights[0]) % 1.0 > 0.5
+    assert circular_distance(lights_later[0], lights[0]) > 0.01
+
+
+def test_rendered_frame_centre_transparent_edges_glowing():
+    frame = render_preview_frame(640, 360, "listening", elapsed=2.0, depth=70)
+    assert frame.shape == (360, 640, 4)
+    assert int(frame[180, 320, 3]) == 0
+    edge = frame[:6, :, 3]
+    assert float(edge.mean()) > 40.0
+    assert int(frame[:, :, 3].max()) > 120
+
+
 if __name__ == "__main__":
     test_wake_phrase_default_and_command_stripping()
     test_wake_aliases_and_no_false_positive()
     test_wake_detector_callback_cooldown()
     test_overlay_geometry_and_click_through_style()
+    test_clouds_and_illumination_move_in_opposite_directions()
+    test_rendered_frame_centre_transparent_edges_glowing()
     print("overlay/wake tests PASS")
