@@ -81,11 +81,16 @@ def _utf8_env():
     return env
 
 
-def chunk_text(text, max_words=12):
+def chunk_text(text, max_words=40):
     """Split spoken text into sentence chunks for synthesis.
 
-    Long answers are synthesized chunk by chunk and concatenated, so one
-    bad chunk never silences the whole reply.
+    Measured on the LOQ (2026-12-17): Piper pads every call with
+    ~0.17s leading + ~0.07s trailing silence and resets prosody, so
+    12-word chunks concatenated into a 16.9s reply with a ~0.24s hole
+    every 12 words — Ahmed's «تقطيع فالصوت». The whole utterance now
+    goes in ONE call (replies are truncated to 25 words anyway); only
+    genuinely long text splits, and only at sentence ends. The bisect
+    fallback in _synth_chunk still saves a reply with a bad word.
     """
     text = " ".join(str(text or "").split())
     if not text:
@@ -389,8 +394,42 @@ def _wav_seconds(path):
         return 0.0
 
 
-def _concat_wavs(pieces, out_path):
-    """Concatenate same-format wavs; False if none readable."""
+def _trim_silence(data, sampwidth, channels, rate,
+                  threshold=328, keep_ms=30):
+    """Trim leading/trailing near-silence from 16-bit PCM frames.
+
+    Piper pads each synthesis with ~0.17s lead + ~0.07s trail; left in,
+    concatenated chunks get an audible hole at every seam. Keep a small
+    pad so word onsets are never clipped.
+    """
+    if sampwidth != 2 or not data:
+        return data
+    import struct
+    frame = sampwidth * max(1, channels)
+    samples = struct.unpack("<%dh" % (len(data) // 2), data)
+    first = last = None
+    for i, s in enumerate(samples):
+        if abs(s) >= threshold:
+            if first is None:
+                first = i
+            last = i
+    if first is None:
+        return data
+    keep = int(rate * keep_ms / 1000) * max(1, channels)
+    start = max(0, first - keep)
+    end = min(len(samples), last + 1 + keep)
+    # Align to whole frames.
+    start -= start % max(1, channels)
+    return data[start * 2:end * 2] if frame else data
+
+
+def _concat_wavs(pieces, out_path, pause_ms=120):
+    """Concatenate same-format wavs into ONE utterance wav.
+
+    Each piece is silence-trimmed; between pieces a single controlled
+    pause (sentence breath) replaces Piper's padding holes. A single
+    piece is trimmed too, so playback starts promptly.
+    """
     frames = []
     params = None
     for piece in pieces:
@@ -398,14 +437,23 @@ def _concat_wavs(pieces, out_path):
             with wave.open(str(piece), "rb") as wav:
                 if params is None:
                     params = wav.getparams()
-                frames.append(wav.readframes(wav.getnframes()))
+                data = wav.readframes(wav.getnframes())
+                frames.append(_trim_silence(
+                    data, wav.getsampwidth(), wav.getnchannels(),
+                    wav.getframerate()))
         except Exception:
             continue
     if not frames or params is None:
         return False
+    pause = b""
+    if len(frames) > 1 and params.sampwidth == 2:
+        pause = b"\x00\x00" * int(
+            params.framerate * pause_ms / 1000) * params.nchannels
     with wave.open(str(out_path), "wb") as wav:
         wav.setparams(params)
-        for data in frames:
+        for i, data in enumerate(frames):
+            if i and pause:
+                wav.writeframes(pause)
             wav.writeframes(data)
     return os.path.isfile(out_path) and os.path.getsize(out_path) > 100
 
