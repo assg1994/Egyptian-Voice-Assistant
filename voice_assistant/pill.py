@@ -5,9 +5,12 @@ confirmation is by voice («تمام/لأ»); the dialog stays fallback only.
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -59,18 +62,50 @@ def _kill_current() -> None:
                 pass
 
 
+def _state_file() -> Path:
+    return Path(tempfile.gettempdir()) / "va-pill-state.json"
+
+
+def _write_state(state: str, label: str | None, sub: str, seconds: float,
+                 typewriter_seconds: float) -> None:
+    """Atomic update for the persistent pill process (anti-flicker:
+    windows are never recreated per word/state, only repainted)."""
+    data = {
+        "state": state,
+        "label": label or STATE_LABELS_AR.get(state, state),
+        "sub": (sub or "")[:600],
+        "seconds": seconds,
+        "typewriter_seconds": typewriter_seconds,
+        "seq": time.time_ns(),
+    }
+    path = _state_file()
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def show_pill(state: str, label: str | None = None, sub: str = "",
               seconds: float = 4.0,
               typewriter_seconds: float = 0.0) -> subprocess.Popen | None:
-    """Show the pill without stealing focus; None off Windows / on error."""
+    """Show the pill without stealing focus; None off Windows / on error.
+
+    Persistent: the first call launches the pill process; later calls
+    only write the state file and the running windows update in place.
+    """
     if sys.platform != "win32":
         return None
-    _kill_current()
+    global _current
+    try:
+        _write_state(state, label, sub, seconds, typewriter_seconds)
+    except Exception:
+        pass
+    if _current is not None and _current.poll() is None:
+        return _current
     script = ROOT / "scripts" / "status-pill.ps1"
     env = dict(os.environ, **pill_env(state, label, sub, seconds,
                                           typewriter_seconds))
+    env["VA_PILL_STATE_FILE"] = str(_state_file())
     try:
-        global _current
         _current = subprocess.Popen(
             ["powershell", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
              "-WindowStyle", "Hidden", "-File", str(script)],

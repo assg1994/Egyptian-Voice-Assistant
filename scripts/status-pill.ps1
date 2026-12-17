@@ -1,19 +1,31 @@
-# Voice-first status pill, direction B-glass (beta3 el AI, frosted glass).
+# Voice-first status pill + message bubble, direction B-glass.
 # Pure ASCII: Arabic text arrives via environment variables from Python.
-# Env: VA_PILL_LABEL, VA_PILL_SUB, VA_PILL_STATE, VA_PILL_SECONDS, VA_ICON
+# Env: VA_PILL_LABEL, VA_PILL_SUB, VA_PILL_STATE, VA_PILL_SECONDS,
+#      VA_PILL_TYPEWRITER_SECONDS, VA_ICON
 #
-# Layout v3 (Ahmed: clean edges/border, not cluttered) - clear zones, RTL:
-#   [waveform | answer text ......... | hairline | robot]
-# Everything is custom-painted in ONE Paint handler (no child controls):
-# WinForms PictureBox/Label fake transparency and paint boxy rectangles
-# over acrylic; direct GDI+ drawing keeps the robot cutout truly
-# transparent, the border a single anti-aliased line, and text unclipped.
-# Answer state: panel anchored at the bottom, EXPANDS UPWARD with a
-# smooth ease, auto-grows with wrapped text length (cap 8 lines, then
-# older lines scroll up and fade). With VA_PILL_TYPEWRITER_SECONDS the
-# words are written word-by-word in sync with the TTS playback duration
-# (wake_service launches us at playback start with the exact duration).
-# Compact state (no sub): 420x64.
+# Layout v5 (Ahmed: glass list rises ABOVE the pill, like a message):
+#   [ glass message bubble - grows upward with the text ]
+#                      v  (subtle tail)
+#   [ base pill 560x64: waveform | state label | robot ]
+# The base pill stays fixed at the bottom and always shows the live
+# state (listening/answering/searching/...). The spoken text lives in
+# a SEPARATE glass message card above it, with a small gap and a
+# subtle tail pointing down toward the pill. The card is bottom-
+# anchored and grows UPWARD as more lines are revealed; words are
+# written word-by-word in sync with TTS playback duration.
+# Everything custom-painted (no child controls): WinForms child controls
+# Label fake transparency and paint boxy rectangles over acrylic;
+# direct GDI+ keeps the robot cutout transparent and borders clean.
+# Clean bubble-card popup (soft shadow, rounded, minimal) v8.
+# Anti-flicker v6/v7: ONE persistent process. Bubble is PRE-SIZED to
+# the final text height before reveal (geometry never changes during
+# typewriter); pill/bubble backgrounds are rendered ONCE to cached
+# bitmaps and blitted - edges never redraw, so no shimmer/jitter. pill.py writes updates to a
+# JSON state file (VA_PILL_STATE_FILE); this script polls it and updates
+# label/text in place - windows are never recreated per word or state.
+# Bubble form size is FIXED; the card grows inside it (repaint only, no
+# window resize/move), region updates are throttled, and invalidation is
+# partial (waveform rect / text rect only). Double-buffered throughout.
 # Single-instance: close any older pill so states replace, never stack.
 try {
     Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
@@ -64,6 +76,8 @@ $script:sub = $env:VA_PILL_SUB
 $script:state = $env:VA_PILL_STATE
 $seconds = 4
 if ($env:VA_PILL_SECONDS) { $seconds = [double]$env:VA_PILL_SECONDS }
+$script:stateFile = $env:VA_PILL_STATE_FILE
+$script:stateStamp = $null
 $script:typeSeconds = 0
 if ($env:VA_PILL_TYPEWRITER_SECONDS) {
     $script:typeSeconds = [double]$env:VA_PILL_TYPEWRITER_SECONDS
@@ -71,7 +85,6 @@ if ($env:VA_PILL_TYPEWRITER_SECONDS) {
 
 # DESIGN.md tokens: navy surface, warm amber accent, teal, calm green/red.
 $script:ink = [System.Drawing.Color]::FromArgb(245, 238, 228)
-$script:dim = [System.Drawing.Color]::FromArgb(222, 208, 192)
 $script:gold = [System.Drawing.Color]::FromArgb(242, 181, 68)
 $script:accent = $script:gold
 if ($script:state -in @('listening','executing','thinking','answering',
@@ -87,10 +100,29 @@ if ($script:state -eq 'error') {
 if ($script:state -eq 'paused') {
     $script:accent = [System.Drawing.Color]::FromArgb(154, 165, 165)
 }
-# State label stays small gold (error/paused follow their accent).
 $script:labelColor = $script:gold
 if ($script:state -eq 'error' -or $script:state -eq 'paused') {
     $script:labelColor = $script:accent
+}
+function Update-Accent {
+    $script:accent = $script:gold
+    if ($script:state -in @('listening','executing','thinking','answering',
+        'searching','browsing','opening','confirming')) {
+        $script:accent = [System.Drawing.Color]::FromArgb(76, 218, 219)
+    }
+    if ($script:state -eq 'done') {
+        $script:accent = [System.Drawing.Color]::FromArgb(109, 213, 140)
+    }
+    if ($script:state -eq 'error') {
+        $script:accent = [System.Drawing.Color]::FromArgb(242, 184, 181)
+    }
+    if ($script:state -eq 'paused') {
+        $script:accent = [System.Drawing.Color]::FromArgb(154, 165, 165)
+    }
+    $script:labelColor = $script:gold
+    if ($script:state -eq 'error' -or $script:state -eq 'paused') {
+        $script:labelColor = $script:accent
+    }
 }
 
 function Get-Font { param([float]$Size, [bool]$Bold)
@@ -105,19 +137,40 @@ function Get-Font { param([float]$Size, [bool]$Bold)
     return New-Object System.Drawing.Font('Tahoma', $Size, $style)
 }
 
-# --- Geometry: generous zones, nothing touches anything else. ---
+function New-RoundedPath {
+    param([float]$X, [float]$Y, [float]$Wid, [float]$Hei, [float]$Rad)
+    $p = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $d = $Rad * 2
+    $p.AddArc($X, $Y, $d, $d, 180, 90)
+    $p.AddArc($X + $Wid - $d, $Y, $d, $d, 270, 90)
+    $p.AddArc($X + $Wid - $d, $Y + $Hei - $d, $d, $d, 0, 90)
+    $p.AddArc($X, $Y + $Hei - $d, $d, $d, 90, 90)
+    $p.CloseFigure()
+    return $p
+}
+
+# --- Geometry: fixed base pill; message bubble floats above it. ---
+$script:pillW = 560
+$script:pillH = 64
+$script:pillRadius = 30
+$script:shadowPad = 14
+$script:robotSize = 48
+$script:robotX = $script:pillW - 14 - $script:robotSize
+$script:dividerX = $script:pillW - 82
+$script:labelRight = $script:dividerX - 22
+$script:labelLeft = 96
+
 $script:hasSub = -not [string]::IsNullOrWhiteSpace($script:sub)
-if ($script:hasSub) { $script:W = 560 } else { $script:W = 420 }
-$script:H = 64
-$script:radius = 30
-$script:robotSize = 56
-if (-not $script:hasSub) { $script:robotSize = 46 }
-# Robot zone: rightmost 76px. Hairline divider, then text zone.
-$script:robotX = $script:W - 16 - $script:robotSize
-$script:dividerX = $script:W - 88
-# Safe padding: text never touches divider or panel edge.
-$script:textRight = $script:dividerX - 24
-if ($script:hasSub) { $script:textLeft = 36 } else { $script:textLeft = 92 }
+$script:bubbleW = 560
+$script:bubbleRadius = 24
+$script:gapY = 12
+$script:tailH = 10
+$script:tailCx = $script:bubbleW - 52
+$script:padX = 28
+$script:padTop = 17
+$script:padBottom = 15
+$script:lineHeight = 24
+$script:maxLines = 8
 
 $iconPath = $env:VA_ICON
 if (-not $iconPath) {
@@ -128,24 +181,22 @@ $script:robot = $null
 if ($iconPath -and (Test-Path $iconPath)) {
     try { $script:robot = [System.Drawing.Image]::FromFile($iconPath) } catch {}
 }
-if (-not $script:robot) { $script:textRight = $script:W - 28 }
+if (-not $script:robot) { $script:labelRight = $script:pillW - 28 }
 
-# --- Wrap answer text into lines; panel height follows line count. ---
-$script:labelFont = Get-Font 11 $true
-$script:subFont = Get-Font 12 $false
-$script:compactFont = Get-Font 15 $true
+$script:labelFont = Get-Font 15 $true
+$script:subFont = Get-Font 12.5 $false
 $script:lines = @()
 $script:totalWords = 0
-$script:lineHeight = 23
-$script:maxLines = 8
-if ($script:hasSub) {
+function Update-Lines {
+    $script:lines = @()
+    $script:totalWords = 0
+    if (-not $script:hasSub) { return }
     $bmp = New-Object System.Drawing.Bitmap(1, 1)
     $mg = [System.Drawing.Graphics]::FromImage($bmp)
     $mfmt = New-Object System.Drawing.StringFormat
     $mfmt.FormatFlags = [System.Drawing.StringFormatFlags]::DirectionRightToLeft
-    # Wrap 16px inside the safe area: GDI measure/draw can differ
-    # by a few px with RTL shaping; first/last words must not clip.
-    $maxW = $script:textRight - $script:textLeft - 16
+    # Wrap 16px inside the safe area so first/last words never clip.
+    $maxW = $script:bubbleW - 2 * $script:padX - 16
     foreach ($para in ($script:sub -split "`n")) {
         $cur = ''
         foreach ($word in ($para -split ' ' | Where-Object { $_ })) {
@@ -164,131 +215,279 @@ if ($script:hasSub) {
         }
     }
     $mg.Dispose(); $bmp.Dispose(); $mfmt.Dispose()
-    $visible = [Math]::Min($script:lines.Count, $script:maxLines)
-    $script:targetH = 38 + $visible * $script:lineHeight + 14
-} else {
-    $script:targetH = 64
 }
+Update-Lines
 $script:revealed = $script:totalWords
 if ($script:typeSeconds -gt 0) { $script:revealed = 0 }
 $script:startedAt = [DateTime]::UtcNow
+$script:phase = 0
 
-function New-RoundedPath {
-    param([float]$X, [float]$Y, [float]$W, [float]$H, [float]$R)
-    $p = New-Object System.Drawing.Drawing2D.GraphicsPath
-    $d = $R * 2
-    $p.AddArc($X, $Y, $d, $d, 180, 90)
-    $p.AddArc($X + $W - $d, $Y, $d, $d, 270, 90)
-    $p.AddArc($X + $W - $d, $Y + $H - $d, $d, $d, 0, 90)
-    $p.AddArc($X, $Y + $H - $d, $d, $d, 90, 90)
-    $p.CloseFigure()
-    return $p
+function Get-RevealedLines {
+    $remaining = $script:revealed
+    $draw = @()
+    foreach ($line in $script:lines) {
+        if ($remaining -le 0) { break }
+        $words = $line -split ' '
+        $take = [Math]::Min($remaining, $words.Count)
+        $draw += ($words[0..($take - 1)] -join ' ')
+        $remaining -= $take
+    }
+    return $draw
+}
+function Get-CardHeight { param([int]$LineCount)
+    $vis = [Math]::Max(1, [Math]::Min($LineCount, $script:maxLines))
+    return $script:padTop + $vis * $script:lineHeight + $script:padBottom
+}
+$script:cardH = Get-CardHeight 1
+if ($script:hasSub) {
+    # Pre-sized to final text: fixed geometry during typewriter.
+    $script:cardH = Get-CardHeight $script:lines.Count
 }
 
-$form = New-Object System.Windows.Forms.Form
-$form.FormBorderStyle = 'None'
-$form.ShowInTaskbar = $false
-$form.TopMost = $true
-$form.AutoScaleMode = 'None'
-$form.DoubleBuffered = $true
-$form.BackColor = [System.Drawing.Color]::FromArgb(11, 18, 32)
-$form.ClientSize = New-Object System.Drawing.Size($script:W, $script:H)
 $screen = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-$form.StartPosition = 'Manual'
-# Bottom-anchored: expansion grows UPWARD, bottom edge never moves.
 $script:bottomY = $screen.Y + $screen.Height - 28
-$script:leftX = $screen.X + [int](($screen.Width - $script:W) / 2)
-$form.Location = New-Object System.Drawing.Point(
-    $script:leftX, ($script:bottomY - $script:H))
-# Region inset by 1px so the painted border is never clipped by the edge.
-$regionPath = New-RoundedPath 0 0 $script:W $script:H $script:radius
-$form.Region = New-Object System.Drawing.Region($regionPath)
+$script:leftX = $screen.X + [int](($screen.Width - $script:pillW) / 2)
+$script:pillTopY = $script:bottomY - $script:pillH
+$script:bubbleBottomY = $script:pillTopY - $script:gapY
 
-$form.Add_Paint({
-    $g = $_.Graphics
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-    $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
-    $W = $script:W; $H = $form.ClientSize.Height
-
-    # Glass body: one smooth vertical navy gradient, clipped to the pill.
-    $body = New-RoundedPath 0.75 0.75 ($W - 1.5) ($H - 1.5) ($script:radius - 0.75)
-    $g.SetClip($body)
-    $gradRect = New-Object System.Drawing.RectangleF(0, 0, $W, $H)
+function New-GlassForm { param([int]$Wid, [int]$Hei)
+    $f = New-Object System.Windows.Forms.Form
+    $f.FormBorderStyle = 'None'
+    $f.ShowInTaskbar = $false
+    $f.TopMost = $true
+    $f.AutoScaleMode = 'None'
+    try {
+        $setStyle = $f.GetType().GetMethod('SetStyle',
+            [System.Reflection.BindingFlags]'NonPublic,Instance')
+        $styles = [System.Windows.Forms.ControlStyles]::AllPaintingInWmPaint -bor
+            [System.Windows.Forms.ControlStyles]::OptimizedDoubleBuffer -bor
+            [System.Windows.Forms.ControlStyles]::UserPaint
+        [void]$setStyle.Invoke($f, @($styles, $true))
+    } catch {}
+    $f.BackColor = [System.Drawing.Color]::FromArgb(11, 18, 32)
+    $f.ClientSize = New-Object System.Drawing.Size($Wid, $Hei)
+    $f.StartPosition = 'Manual'
+    return $f
+}
+function Paint-GlassBody { param($G, [int]$Wid, [int]$Hei, [float]$Rad,
+                                 [int]$TopA, [int]$BotA)
+    $body = New-RoundedPath 0.75 0.75 ($Wid - 1.5) ($Hei - 1.5) ($Rad - 0.75)
+    $G.SetClip($body)
+    $gradRect = New-Object System.Drawing.RectangleF(0, 0, $Wid, $Hei)
     $grad = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
         $gradRect,
-        [System.Drawing.Color]::FromArgb(238, 24, 36, 58),
-        [System.Drawing.Color]::FromArgb(238, 10, 16, 30), 90.0)
-    $g.FillRectangle($grad, 0, 0, $W, $H)
-    # Soft top sheen, fading out by mid-height (no hard band).
-    $sheenRect = New-Object System.Drawing.RectangleF(0, 0, $W, ($H * 0.55))
+        [System.Drawing.Color]::FromArgb($TopA, 26, 39, 62),
+        [System.Drawing.Color]::FromArgb($BotA, 10, 16, 30), 90.0)
+    $G.FillRectangle($grad, 0, 0, $Wid, $Hei)
+    $sheenRect = New-Object System.Drawing.RectangleF(0, 0, $Wid, ($Hei * 0.55))
     $sheen = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
         $sheenRect,
         [System.Drawing.Color]::FromArgb(34, 255, 255, 255),
         [System.Drawing.Color]::FromArgb(0, 255, 255, 255), 90.0)
-    $g.FillRectangle($sheen, $sheenRect)
+    $G.FillRectangle($sheen, $sheenRect)
+    $grad.Dispose(); $sheen.Dispose()
+    return $body
+}
+function Paint-Border { param($G, [int]$Wid, [int]$Hei, [float]$Rad)
+    $path = New-RoundedPath 0.75 0.75 ($Wid - 1.5) ($Hei - 1.5) ($Rad - 0.75)
+    $pen = New-Object System.Drawing.Pen(
+        [System.Drawing.Color]::FromArgb(150, 255, 226, 170), 1.2)
+    $G.DrawPath($pen, $path)
+    $pen.Dispose(); $path.Dispose()
+}
+function Init-Graphics { param($G)
+    $G.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $G.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $G.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $G.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+}
 
-    # Hairline divider between text and robot zones.
+
+
+function Paint-SoftShadow { param($G, [int]$Wid, [int]$Hei, [float]$Rad)
+    # Layered translucent rounded rects = soft drop shadow, painted
+    # once into the cached background (never per frame).
+    for ($i = 10; $i -ge 1; $i--) {
+        $alpha = [int](7 + (10 - $i) * 3)
+        $brush = New-Object System.Drawing.SolidBrush(
+            [System.Drawing.Color]::FromArgb($alpha, 0, 0, 0))
+        $path = New-RoundedPath (-$i) (-$i + 4) ($Wid + 2 * $i) `
+            ($Hei + 2 * $i) ($Rad + $i)
+        $G.FillPath($brush, $path)
+        $path.Dispose(); $brush.Dispose()
+    }
+}
+
+# --- Cached background bitmaps: rendered once per state/size, then
+# blitted every frame. Rounded edges are drawn a single time with
+# anti-aliasing and never redrawn, so they cannot shimmer. ---
+$script:pillBg = $null
+$script:bubbleBg = $null
+function Build-PillBg {
+    if ($script:pillBg) { $script:pillBg.Dispose() }
+    $bmp = New-Object System.Drawing.Bitmap(
+        ($script:pillW + 2 * $script:shadowPad),
+        ($script:pillH + 2 * $script:shadowPad))
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    Init-Graphics $g
+    $g.TranslateTransform($script:shadowPad, $script:shadowPad)
+    Paint-SoftShadow $g $script:pillW $script:pillH $script:pillRadius
+    $body = Paint-GlassBody $g $script:pillW $script:pillH $script:pillRadius 238 238
     if ($script:robot) {
         $divPen = New-Object System.Drawing.Pen(
             [System.Drawing.Color]::FromArgb(46, 255, 255, 255), 1)
-        $g.DrawLine($divPen, $script:dividerX, 18, $script:dividerX, ($H - 18))
+        $g.DrawLine($divPen, $script:dividerX, 16, $script:dividerX,
+                    ($script:pillH - 16))
         $divPen.Dispose()
-    }
-
-    # Robot: transparent cutout drawn directly (no PictureBox box).
-    if ($script:robot) {
-        $ry = [int](($H - $script:robotSize) / 2)
+        $ry = [int](($script:pillH - $script:robotSize) / 2)
         $g.DrawImage($script:robot, $script:robotX, $ry,
                      $script:robotSize, $script:robotSize)
     }
+    $g.ResetClip()
+    Paint-Border $g $script:pillW $script:pillH $script:pillRadius
+    $body.Dispose()
+    $g.Dispose()
+    $script:pillBg = $bmp
+}
+function Build-BubbleBg {
+    if ($script:bubbleBg) { $script:bubbleBg.Dispose() }
+    $bmp = New-Object System.Drawing.Bitmap(
+        ($script:bubbleW + 2 * $script:shadowPad),
+        ($script:bubbleFormH + 2 * $script:shadowPad))
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    Init-Graphics $g
+    $g.TranslateTransform($script:shadowPad, $script:shadowPad)
+    $g.TranslateTransform(0, (Get-CardTop))
+    Paint-SoftShadow $g $script:bubbleW ([int]$script:cardH) $script:bubbleRadius
+    $cardHei = [int]$script:cardH
+    $tailBrush = New-Object System.Drawing.SolidBrush(
+        [System.Drawing.Color]::FromArgb(238, 13, 20, 36))
+    $tail = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $pts = @(
+        (New-Object System.Drawing.PointF(($script:tailCx - 11), ($cardHei - 3))),
+        (New-Object System.Drawing.PointF(($script:tailCx + 11), ($cardHei - 3))),
+        (New-Object System.Drawing.PointF($script:tailCx, ($cardHei + $script:tailH - 1))))
+    $tail.AddPolygon($pts)
+    $g.FillPath($tailBrush, $tail)
+    $tailPen = New-Object System.Drawing.Pen(
+        [System.Drawing.Color]::FromArgb(120, 255, 226, 170), 1.1)
+    $g.DrawLine($tailPen, ($script:tailCx - 11), ($cardHei - 2),
+                $script:tailCx, ($cardHei + $script:tailH - 1))
+    $g.DrawLine($tailPen, $script:tailCx, ($cardHei + $script:tailH - 1),
+                ($script:tailCx + 11), ($cardHei - 2))
+    $tailPen.Dispose(); $tailBrush.Dispose(); $tail.Dispose()
+    $body = Paint-GlassBody $g $script:bubbleW $cardHei $script:bubbleRadius 240 240
+    $g.ResetClip()
+    Paint-Border $g $script:bubbleW $cardHei $script:bubbleRadius
+    $body.Dispose()
+    $g.Dispose()
+    $script:bubbleBg = $bmp
+}
 
-    # Waveform bars only in compact (listening-style) states, far left,
-    # clear of the text zone. Answer state stays calm: no bars.
-    if (-not $script:hasSub) {
-        $brush = New-Object System.Drawing.SolidBrush($script:accent)
-        $heights = @(8, 18, 28, 14, 22, 10)
-        for ($i = 0; $i -lt $heights.Count; $i++) {
-            $bh = $heights[$i]
-            $x = 28 + $i * 9
-            $y = [int](($H - $bh) / 2)
-            $bar = New-RoundedPath $x $y 5 $bh 2.5
-            $g.FillPath($brush, $bar)
-            $bar.Dispose()
+# --- Base pill: fixed, robot + live state + waveform. ---
+$pill = New-GlassForm ($script:pillW + 2 * $script:shadowPad) `
+    ($script:pillH + 2 * $script:shadowPad)
+$pill.Location = New-Object System.Drawing.Point(
+    ($script:leftX - $script:shadowPad),
+    ($script:pillTopY - $script:shadowPad))
+$rp = New-RoundedPath 0 0 ($script:pillW + 2 * $script:shadowPad) `
+    ($script:pillH + 2 * $script:shadowPad) ($script:pillRadius + $script:shadowPad)
+$pill.Region = New-Object System.Drawing.Region($rp)
+$rp.Dispose()
+$pill.Add_Paint({
+    $g = $_.Graphics
+    Init-Graphics $g
+    if (-not $script:pillBg) { Build-PillBg }
+    $g.DrawImage($script:pillBg, 0, 0)
+    $g.TranslateTransform($script:shadowPad, $script:shadowPad)
+    # Waveform bars far left, gently animated while active.
+    $brush = New-Object System.Drawing.SolidBrush($script:accent)
+    $base = @(8, 18, 28, 14, 22, 10)
+    for ($i = 0; $i -lt $base.Count; $i++) {
+        $bh = $base[$i]
+        if ($script:state -in @('listening','answering','searching',
+            'browsing','thinking','executing','opening')) {
+            $bh = [int]($bh * (0.72 + 0.28 *
+                [Math]::Sin($script:phase + $i * 1.1)))
+            if ($bh -lt 5) { $bh = 5 }
         }
-        $brush.Dispose()
+        $x = 28 + $i * 9
+        $y = [int](($script:pillH - $bh) / 2)
+        $bar = New-RoundedPath $x $y 5 $bh 2.5
+        $g.FillPath($brush, $bar)
+        $bar.Dispose()
     }
-
-    # Text zone: label (small gold) over answer lines. Typewriter:
-    # only revealed words are drawn; long text scrolls (last 8 lines,
-    # oldest visible line faded). Nothing touches the border.
+    $brush.Dispose()
     $fmt = New-Object System.Drawing.StringFormat
     $fmt.FormatFlags = [System.Drawing.StringFormatFlags]::DirectionRightToLeft
     $fmt.Alignment = [System.Drawing.StringAlignment]::Near
+    $fmt.LineAlignment = [System.Drawing.StringAlignment]::Center
     $fmt.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
-    $textW = $script:textRight - $script:textLeft
-    if ($script:hasSub) {
-        $labelBrush = New-Object System.Drawing.SolidBrush($script:labelColor)
-        $labelRect = New-Object System.Drawing.RectangleF(
-            $script:textLeft, 12, $textW, 22)
-        $g.DrawString($script:label, $script:labelFont, $labelBrush,
-                      $labelRect, $fmt)
-        $labelBrush.Dispose()
-        # Which lines are (partly) revealed?
-        $remaining = $script:revealed
-        $drawLines = @()
-        foreach ($line in $script:lines) {
-            if ($remaining -le 0) { break }
-            $words = $line -split ' '
-            $take = [Math]::Min($remaining, $words.Count)
-            $drawLines += ($words[0..($take - 1)] -join ' ')
-            $remaining -= $take
-        }
+    $labelBrush = New-Object System.Drawing.SolidBrush($script:labelColor)
+    $labelRect = New-Object System.Drawing.RectangleF(
+        $script:labelLeft, 6,
+        ($script:labelRight - $script:labelLeft), ($script:pillH - 12))
+    $g.DrawString($script:label, $script:labelFont, $labelBrush,
+                  $labelRect, $fmt)
+    $labelBrush.Dispose(); $fmt.Dispose()
+})
+$pill.Add_Shown({ Enable-Glass $pill })
+
+# --- Message bubble: separate glass card above the pill. ---
+$bubble = $null
+$script:bubbleFormH = [int]((Get-CardHeight $script:maxLines) + $script:tailH)
+$script:regionCardH = -1
+function Get-CardTop { return [int]($script:bubbleFormH - $script:tailH - $script:cardH) }
+function Set-BubbleGeometry {
+    # Form size/location NEVER change (no resize flicker). Only the
+    # region follows the growing card, throttled to 4px steps.
+    if ([Math]::Abs($script:cardH - $script:regionCardH) -lt 4 -and
+        $script:regionCardH -ge 0) { return }
+    $script:regionCardH = $script:cardH
+    $topY = Get-CardTop
+    $cardPath = New-RoundedPath 0 ($topY) `
+        ($script:bubbleW + 2 * $script:shadowPad) `
+        ($script:cardH + 2 * $script:shadowPad) `
+        ($script:bubbleRadius + $script:shadowPad)
+    $region = New-Object System.Drawing.Region($cardPath)
+    $tail = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $pts = @(
+        (New-Object System.Drawing.PointF(($script:shadowPad + $script:tailCx - 11), ($topY + $script:shadowPad + $script:cardH - 2))),
+        (New-Object System.Drawing.PointF(($script:shadowPad + $script:tailCx + 11), ($topY + $script:shadowPad + $script:cardH - 2))),
+        (New-Object System.Drawing.PointF(($script:shadowPad + $script:tailCx), ($topY + $script:shadowPad + $script:cardH + $script:tailH - 1))))
+    $tail.AddPolygon($pts)
+    $region.Union($tail)
+    $old = $bubble.Region
+    $bubble.Region = $region
+    if ($old) { $old.Dispose() }
+    $cardPath.Dispose(); $tail.Dispose()
+}
+if ($true) {
+    $bubble = New-GlassForm ($script:bubbleW + 2 * $script:shadowPad) `
+        ($script:bubbleFormH + 2 * $script:shadowPad)
+    $bubble.Location = New-Object System.Drawing.Point(
+        ($script:leftX - $script:shadowPad),
+        ($script:bubbleBottomY - $script:bubbleFormH - $script:shadowPad))
+    Set-BubbleGeometry
+    $bubble.Add_Paint({
+        $g = $_.Graphics
+        Init-Graphics $g
+        if (-not $script:bubbleBg) { Build-BubbleBg }
+        $g.DrawImage($script:bubbleBg, 0, 0)
+        $g.TranslateTransform($script:shadowPad, $script:shadowPad)
+        $g.TranslateTransform(0, (Get-CardTop))
+        $fmt = New-Object System.Drawing.StringFormat
+        $fmt.FormatFlags = [System.Drawing.StringFormatFlags]::DirectionRightToLeft
+        $fmt.Alignment = [System.Drawing.StringAlignment]::Near
+        $fmt.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
+        $textLeft = $script:padX
+        $textW = $script:bubbleW - 2 * $script:padX
+        $drawLines = @(Get-RevealedLines)
         $scrolled = $drawLines.Count -gt $script:maxLines
         if ($scrolled) {
             $drawLines = $drawLines[($drawLines.Count - $script:maxLines)..($drawLines.Count - 1)]
         }
+        if ($drawLines.Count -eq 0) { $drawLines = @('') }
         for ($i = 0; $i -lt $drawLines.Count; $i++) {
             $alpha = 255
             if ($scrolled -and $i -eq 0) { $alpha = 110 }
@@ -296,89 +495,124 @@ $form.Add_Paint({
                 [System.Drawing.Color]::FromArgb($alpha, $script:ink.R,
                     $script:ink.G, $script:ink.B))
             $rect = New-Object System.Drawing.RectangleF(
-                $script:textLeft, (38 + $i * $script:lineHeight), $textW,
-                $script:lineHeight)
-            $g.DrawString($drawLines[$i], $script:subFont, $brush, $rect, $fmt)
+                $textLeft, ($script:padTop + $i * $script:lineHeight),
+                $textW, $script:lineHeight)
+            if ($drawLines[$i]) {
+                $g.DrawString($drawLines[$i], $script:subFont, $brush, $rect, $fmt)
+            }
             $brush.Dispose()
         }
-        # Gold caret after the last revealed word while still writing.
         if ($script:typeSeconds -gt 0 -and
-            $script:revealed -lt $script:totalWords -and
-            $drawLines.Count -gt 0) {
+            $script:revealed -lt $script:totalWords) {
             $last = $drawLines[$drawLines.Count - 1]
-            $lw = $g.MeasureString($last, $script:subFont, 10000, $fmt).Width
-            $cx = $script:textRight - $lw - 8
-            $cy = 38 + ($drawLines.Count - 1) * $script:lineHeight + 3
+            $lw = 0
+            if ($last) {
+                $lw = $g.MeasureString($last, $script:subFont, 10000, $fmt).Width
+            }
+            $cx = $script:bubbleW - $script:padX - $lw - 8
+            $cy = $script:padTop + ($drawLines.Count - 1) * $script:lineHeight + 3
             $caretBrush = New-Object System.Drawing.SolidBrush($script:gold)
             $caret = New-RoundedPath $cx $cy 3 16 1.5
             $g.FillPath($caretBrush, $caret)
             $caret.Dispose(); $caretBrush.Dispose()
         }
-    } else {
-        $labelBrush = New-Object System.Drawing.SolidBrush($script:ink)
-        $fmt.LineAlignment = [System.Drawing.StringAlignment]::Center
-        $labelRect = New-Object System.Drawing.RectangleF(
-            $script:textLeft, 6, $textW, ($H - 12))
-        $g.DrawString($script:label, $script:compactFont, $labelBrush,
-                      $labelRect, $fmt)
-        $labelBrush.Dispose()
-    }
-    $fmt.Dispose()
-    $g.ResetClip()
-
-    # Single clean border: one 1.2px anti-aliased line, inset so it is
-    # fully inside the region (no double edge, no clipped rough rim).
-    $borderPath = New-RoundedPath 0.75 0.75 ($W - 1.5) ($H - 1.5) ($script:radius - 0.75)
-    $borderPen = New-Object System.Drawing.Pen(
-        [System.Drawing.Color]::FromArgb(150, 255, 226, 170), 1.2)
-    $g.DrawPath($borderPen, $borderPath)
-    $borderPen.Dispose(); $borderPath.Dispose()
-    $grad.Dispose(); $sheen.Dispose(); $body.Dispose()
-})
-$form.Add_Shown({ Enable-Glass $form })
+        $fmt.Dispose()
+    })
+    $bubble.Add_Shown({ Enable-Glass $bubble })
+}
 
 $script:lifeSeconds = $seconds
+$script:visible = $true
+function Apply-StateUpdate { param($Data)
+    $script:state = [string]$Data.state
+    $script:label = [string]$Data.label
+    $script:sub = [string]$Data.sub
+    $script:hasSub = -not [string]::IsNullOrWhiteSpace($script:sub)
+    $script:lifeSeconds = [double]$Data.seconds
+    $script:typeSeconds = [double]$Data.typewriter_seconds
+    Update-Accent
+    Update-Lines
+    $script:revealed = $script:totalWords
+    if ($script:typeSeconds -gt 0) { $script:revealed = 0 }
+    if ($script:hasSub) {
+        $script:cardH = Get-CardHeight $script:lines.Count
+    }
+    $script:regionCardH = -1
+    Set-BubbleGeometry
+    Build-PillBg
+    Build-BubbleBg
+    $script:startedAt = [DateTime]::UtcNow
+    if (-not $script:visible) {
+        $pill.Show()
+        $script:visible = $true
+    }
+    if ($script:hasSub) { if (-not $bubble.Visible) { $bubble.Show() } }
+    else { if ($bubble.Visible) { $bubble.Hide() } }
+    $pill.Invalidate()
+    if ($bubble.Visible) { $bubble.Invalidate() }
+}
 $timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 33
+$timer.Interval = 50
 $timer.Add_Tick({
+    # Persistent mode: pick up state updates without recreating windows.
+    if ($script:stateFile -and (Test-Path $script:stateFile)) {
+        try {
+            $stamp = (Get-Item $script:stateFile).LastWriteTimeUtc
+            if ($stamp -ne $script:stateStamp) {
+                $script:stateStamp = $stamp
+                $raw = Get-Content $script:stateFile -Raw -Encoding UTF8
+                if ($raw) { Apply-StateUpdate ($raw | ConvertFrom-Json) }
+            }
+        } catch {}
+    }
     $elapsed = ([DateTime]::UtcNow - $script:startedAt).TotalSeconds
     if ($elapsed -ge $script:lifeSeconds) {
-        $timer.Stop(); $form.Close(); return
+        if ($script:stateFile) {
+            # Stay alive hidden for the next update: no recreate flash.
+            if ($script:visible) {
+                $bubble.Hide(); $pill.Hide()
+                $script:visible = $false
+            }
+            return
+        }
+        $timer.Stop()
+        if ($bubble) { $bubble.Close() }
+        $pill.Close()
+        return
     }
-    $dirty = $false
-    # Smooth upward expansion (ease-out, ~300ms), bottom anchored.
-    $curH = $form.ClientSize.Height
-    if ($curH -ne $script:targetH) {
-        $t = [Math]::Min(1.0, $elapsed / 0.30)
-        $ease = 1 - [Math]::Pow(1 - $t, 3)
-        $newH = [int][Math]::Round(64 + ($script:targetH - 64) * $ease)
-        if ($t -ge 1.0) { $newH = $script:targetH }
-        if ($newH -ne $curH) {
-            $form.ClientSize = New-Object System.Drawing.Size($script:W, $newH)
-            $form.Location = New-Object System.Drawing.Point(
-                $script:leftX, ($script:bottomY - $newH))
-            $rp = New-RoundedPath 0 0 $script:W $newH $script:radius
-            $oldRegion = $form.Region
-            $form.Region = New-Object System.Drawing.Region($rp)
-            if ($oldRegion) { $oldRegion.Dispose() }
-            $rp.Dispose()
-            $dirty = $true
+    if (-not $script:visible) { return }
+    $script:phase += 0.22
+    # Partial invalidation: waveform strip only, never the whole pill.
+    $waveRect = New-Object System.Drawing.Rectangle((20 + $script:shadowPad), (12 + $script:shadowPad), 72, 40)
+    $pill.Invalidate($waveRect)
+    if ($bubble -and $bubble.Visible) {
+        $dirty = $false
+        if ($script:typeSeconds -gt 0 -and
+            $script:revealed -lt $script:totalWords) {
+            $progress = [Math]::Min(1.0, $elapsed / $script:typeSeconds)
+            $want = [int][Math]::Floor($progress * $script:totalWords)
+            if ($elapsed -ge $script:typeSeconds) { $want = $script:totalWords }
+            if ($want -ne $script:revealed) {
+                $script:revealed = $want
+                $dirty = $true
+            }
+        }
+        # Geometry fixed (pre-sized): typewriter repaints text only.
+        if ($dirty) {
+            # Text/card area only.
+            $topY = Get-CardTop
+            $cardRect = New-Object System.Drawing.Rectangle(
+                $script:shadowPad,
+                [Math]::Max(0, ($topY + $script:shadowPad - 4)),
+                $script:bubbleW,
+                ([int]$script:cardH + $script:tailH + 8))
+            $bubble.Invalidate($cardRect)
         }
     }
-    # Typewriter reveal synced to TTS duration.
-    if ($script:typeSeconds -gt 0 -and
-        $script:revealed -lt $script:totalWords) {
-        $progress = [Math]::Min(1.0, $elapsed / $script:typeSeconds)
-        $want = [int][Math]::Floor($progress * $script:totalWords)
-        if ($elapsed -ge $script:typeSeconds) { $want = $script:totalWords }
-        if ($want -ne $script:revealed) {
-            $script:revealed = $want
-            $dirty = $true
-        }
-    }
-    if ($dirty) { $form.Invalidate() }
 })
 $timer.Start()
-[void]$form.ShowDialog()
+if ($bubble -and $script:hasSub) { $bubble.Show() }
+[void]$pill.ShowDialog()
+if ($bubble -and -not $bubble.IsDisposed) { $bubble.Close() }
 if ($script:robot) { $script:robot.Dispose() }
 exit 0

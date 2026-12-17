@@ -75,9 +75,21 @@ def test_panel_expands_upward_typewriter():
     assert env["VA_PILL_TYPEWRITER_SECONDS"] == "3.5"
     assert len(env["VA_PILL_SUB"]) == 600  # panel auto-grows, no 90 cap
     script = (ROOT / "scripts" / "status-pill.ps1").read_text(encoding="utf-8")
-    for marker in ("bottomY", "targetH", "maxLines", "typeSeconds",
+    for marker in ("bubbleBottomY", "cardH", "maxLines", "typeSeconds",
                    "revealed", "DrawImage"):
         assert marker in script, marker
+    # v5: separate glass message bubble ABOVE the fixed base pill.
+    for marker in ("bubble", "tailCx", "gapY", "pillTopY",
+                   "Get-RevealedLines", "Set-BubbleGeometry"):
+        assert marker in script, marker
+    # v6 anti-flicker: persistent process, fixed bubble form, partial
+    # invalidation, double buffering.
+    for marker in ("VA_PILL_STATE_FILE", "Apply-StateUpdate",
+                   "bubbleFormH", "waveRect", "cardRect",
+                   "OptimizedDoubleBuffer"):
+        assert marker in script, marker
+    pill_src = (ROOT / "voice_assistant" / "pill.py").read_text(encoding="utf-8")
+    assert "_write_state" in pill_src and "va-pill-state.json" in pill_src
     # No fake-transparent child controls (boxed robot defect).
     assert "PictureBox" not in script and "Windows.Forms.Label" not in script
     wake = (ROOT / "voice_assistant" / "wake_service.py").read_text(encoding="utf-8")
