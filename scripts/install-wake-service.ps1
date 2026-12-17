@@ -37,6 +37,8 @@ foreach ($link in @($startupLink, $desktopLink)) {
     $shortcut.Arguments = '-m voice_assistant.wake_service'
     $shortcut.WorkingDirectory = $AppDir
     $shortcut.WindowStyle = 7
+    $iconPath = Join-Path $AppDir 'assets\bta3-el-ai-icon.ico'
+    if (Test-Path -LiteralPath $iconPath) { $shortcut.IconLocation = "$iconPath,0" }
     $shortcut.Description = 'Egyptian Voice Assistant - always listening for the wake phrase'
     $shortcut.Save()
     Write-Host "Shortcut: $link"
