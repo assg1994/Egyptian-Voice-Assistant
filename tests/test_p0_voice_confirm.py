@@ -56,6 +56,7 @@ def test_unclear_then_yes():
 def test_timeout_cancels_no_dialog_on_linux():
     spoken = []
     svc = make_service([], spoken)
+    svc.cfg["confirm_dialog_fallback"] = False
     svc.confirm_timeout_s = 0.3
     assert svc._confirm(PLAN, lambda timeout: None) is False
     print("timeout cancel OK")
