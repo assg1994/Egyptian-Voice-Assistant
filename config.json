@@ -5,5 +5,17 @@
   "gemini_model": "gemini-2.5-flash",
   "whisper_model": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
   "confirm_yellow": true,
-  "confirm_red_manual": true
+  "confirm_red_manual": true,
+  "wake_word_enabled": true,
+  "wake_word": "يا مساعد",
+  "wake_word_aliases": [
+    "يا مساعد",
+    "يامساعد",
+    "يا المساعد",
+    "ya mosa3ed",
+    "ya musaed"
+  ],
+  "wake_word_cooldown_seconds": 2.0,
+  "overlay_enabled": true,
+  "overlay_thickness": 22
 }

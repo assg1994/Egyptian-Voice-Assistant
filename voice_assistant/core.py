@@ -39,7 +39,7 @@ def plan_rules(command: str) -> Plan:
     c = command.strip()
     risk = classify(c)
     acts = []
-    m = re.search(r"(?:دور|ابحث|search)(?:\s+عن|\s+على)?\s+(.+)", c, re.I)
+    m = re.search(r"(?:دور|ابحث|search)(?:\s+عن|\s+على|\s+علي)?\s+(.+)", c, re.I)
     if m:
         q = m.group(1).strip(" .؟?")
         acts.append(Action("search", "https://www.google.com/search?q=" + q.replace(" ", "+"), q, risk))

@@ -32,6 +32,7 @@ A free, open-source voice computer-use assistant built for **Egyptian Arabic** s
 - 🌐 **Real browser actions** — Playwright-driven web control, tested end to end
 - 📖 **Learn-once recipes** — teach a task once, replay it fast
 - 🔌 **MCP server** — planning-only mode for agent integrations (never executes by itself)
+- ✨ **Wake phrase + edge glow** — configurable «يا مساعد» transcript trigger with a click-through ambient glow around the screen edges (listening/thinking/done states)
 
 ### 🚀 Quick start
 
@@ -82,7 +83,7 @@ Voice (faster-whisper, Egyptian prompt)
 
 - ✅ Working MVP, tested 2026-12-15 — see the [test report](docs/test-report-2026-12-15.md)
 - ⚠️ A supervised assistant, not a speed demon: browser actions run in ~0.1–0.2s once planned; voice/planning is the bottleneck (CPU transcription ~40s/clip on a modest CPU, far faster on a GPU laptop)
-- 🔜 Next: Windows desktop control, live microphone, vision model
+- 🔜 Next: Windows desktop control, always-listening wake-word engine, vision model. The current wake hook detects «يا مساعد» in a transcript; it is not yet a low-power always-listening model.
 
 ### 📄 License
 
@@ -103,6 +104,7 @@ MIT — see [LICENSE](LICENSE). Built by **Ahmed El-Baroodi** («بتاع الـ
 - 🌐 **متصفح حقيقي** — تحكم فعلي في الويب بـ Playwright ومتجرب من الأول للآخر
 - 📖 **وصفات تتعلم مرة** — علمه المهمة مرة ويعيدها بسرعة
 - 🔌 **سيرفر MCP** — وضع تخطيط بس للتكامل مع الوكلاء، عمره ما ينفذ لوحده
+- ✨ **كلمة تنبيه وتوهج حواف** — «يا مساعد» قابلة للتغيير من الإعدادات، مع نور حوالين حواف الشاشة بيعدي الضغطات وبيوضح حالة السمع والتفكير والانتهاء
 
 ### 🚀 التشغيل السريع
 
@@ -143,7 +145,7 @@ python -m venv .venv
 
 - ✅ نسخة شغالة ومتجربة 15 ديسمبر 2026 — شوف [تقرير التجربة](docs/test-report-2026-12-15.md)
 - ⚠️ مساعد تحت إشرافك مش وحش سرعة: خطوات المتصفح 0.1–0.2 ثانية بعد التخطيط، والصوت والتخطيط هما البطء (تفريغ الصوت على معالج صغير حوالي 40 ثانية للمقطع، وأسرع بكتير على كارت شاشة)
-- 🔜 اللي جاي: تحكم في سطح مكتب ويندوز، مايك مباشر، نموذج رؤية
+- 🔜 اللي جاي: تحكم في سطح مكتب ويندوز، محرك كلمة تنبيه شغال على طول، نموذج رؤية. الحالي بيكتشف «يا مساعد» من النص المتفرغ، ولسه مش موديل سمع دائم خفيف.
 
 ### 📄 الترخيص
 
