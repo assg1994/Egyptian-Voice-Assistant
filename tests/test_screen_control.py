@@ -27,7 +27,13 @@ def _spec(command):
 
 def test_describe_variants():
     for cmd in ("شوف انا شايف ايه", "ايه اللي قدامي", "وصف الشاشة",
-                "شايف ايه", "ايه المفتوح قدامي"):
+                "شايف ايه", "ايه المفتوح قدامي",
+                # Live bug 2026-12-17: trailing now-filler + wake in the
+                # same utterance fell through to a note that only repeated
+                # «سمعتك بتقول...» and did nothing.
+                "شوف انا شايف ايه دلوقت", "شوف انا شايف ايه دلوقتي",
+                "شوف انا شايف ايه دلوقا", "يا مساعد شوف انا شايف ايه دلوقت",
+                "ايه اللي قدامي دلوقتي", "الشاشة فيها ايه حالا"):
         a, spec = _spec(cmd)
         assert spec["op"] == "describe", cmd
         assert a.risk == "green", cmd
@@ -79,6 +85,38 @@ def test_click_scroll_edit():
     assert spec["keys"] == "^a" and a.risk == "green"
     a, spec = _spec("تراجع")
     assert spec["keys"] == "^z" and a.risk == "yellow"
+
+
+def test_dictate_send_one_command():
+    # Live bug 2026-12-17: «ابعث لميوز صباح الخير يا ميوز» only repeated
+    # truncated «سمعتك بتقول ابعث الميوز» and sent nothing.
+    for cmd, text in (
+            ("ابعث لميوز صباح الخير يا ميوز", "صباح الخير يا ميوز"),
+            ("يا مساعد ابعث لميوز صباح الخير يا ميوز", "صباح الخير يا ميوز"),
+            ("ابعت الميوز صباح الخير", "صباح الخير"),
+            ("ارسل لموسي انا جاي في الطريق", "انا جاي في الطريق")):
+        a, spec = _spec(cmd)
+        assert spec["op"] == "dictate_send", cmd
+        assert spec["text"] == text, (cmd, spec)  # never truncated
+        assert spec["window"] == "Muse", cmd
+        assert a.risk == "yellow", cmd
+    assert "وأبعت" in describe_ar(
+        {"op": "dictate_send", "text": "سلام", "target_word": "ميوز"})
+    calls = []
+    def fake(action, spec):
+        calls.append(action)
+        return {"ok": True, "verified": True}
+    r = execute_screen({"op": "dictate_send", "text": "صباح الخير",
+                        "target_word": "ميوز", "window": "Muse"},
+                       runner=fake)
+    assert r["ok"] and calls == ["type", "send"], (r, calls)
+    # Type failure must not send.
+    calls.clear()
+    r = execute_screen({"op": "dictate_send", "text": "سلام",
+                        "target_word": "ميوز", "window": "Muse"},
+                       runner=lambda a, s: {"ok": False,
+                                            "detail": "window not found: Muse"})
+    assert not r["ok"]
 
 
 def test_send_gate():

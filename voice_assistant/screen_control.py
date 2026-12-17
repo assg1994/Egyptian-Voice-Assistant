@@ -35,6 +35,8 @@ PS_SCRIPT = ROOT / "scripts" / "screen-control.ps1"
 # Dictation targets Ahmed actually uses; value = window-title needle.
 TARGET_ALIASES = {
     "ميوز": "Muse", "موسي": "Muse", "موسى": "Muse", "ميوس": "Muse",
+    # STT variants Ahmed actually produced: «ابعث الميوز»
+    "الميوز": "Muse", "اللميوز": "Muse", "الميوس": "Muse", "الموسي": "Muse",
     "muse": "Muse",
     "واتساب": "WhatsApp", "whatsapp": "WhatsApp",
     "تليجرام": "Telegram", "telegram": "Telegram",
@@ -46,17 +48,32 @@ SEND_LABELS = ["Send", "إرسال", "ارسال", "ابعت", "Submit", "➤", 
 _WAKE = re.compile(
     r"^(?:يا+|لا|لاه|ياه|ي)\s*مساعد[هة]?\s*[،,]?\s*|"
     r"^(?:ممكن|لو سمحت|من فضلك|please)\s+", re.I)
+# Trailing "now" filler Ahmed/STT actually produce: دلوقت / دلوقتي /
+# دلوقا (Whisper hearing) / حالا / الآن.  Live bug 2026-12-17: «شوف انا
+# شايف ايه دلوقت» missed the anchored describe regex, fell through to
+# a note, and the assistant only repeated «سمعتك بتقول...» doing nothing.
+_NOW = r"(?:دلوقت|دلوقتي|دلوقا|دلوقتى|حالا|حالاً|الآن|الان|now)"
 _DESCRIBE = re.compile(
-    r"^(?:شوف|شوفي|بص|بصي)?\s*(?:انا\s+)?(?:شايف\s+ايه|ايه\s+اللي\s+قدامي|"
-    r"ايه\s+المفتوح(?:\s+قدامي)?|وصف\s+الشاشه|وصف\s+الشاشة|اوصف\s+الشاشه|"
+    r"^(?:طيب\s+|يعني\s+)?(?:شوف|شوفي|بص|بصي)?\s*(?:انا\s+|أنا\s+)?"
+    r"(?:شايف\s+(?:ايه|إيه)|ايه\s+اللي\s+قدامي|إيه\s+اللي\s+قدامي|"
+    r"ايه\s+المفتوح(?:\s+قدامي)?|الشاشه\s+فيها\s+ايه|الشاشة\s+فيها\s+ايه|"
+    r"وصف\s+الشاشه|وصف\s+الشاشة|اوصف\s+الشاشه|"
     r"اوصف\s+الشاشة|اقرا\s+الشاشه|اقرأ\s+الشاشة|ايه\s+اللي\s+على\s+الشاشه|"
     r"ايه\s+اللي\s+على\s+الشاشة|what(?:'s| is) on (?:my )?screen|"
-    r"describe (?:the )?screen)\s*[؟?]?\s*$", re.I)
+    r"describe (?:the )?screen)"
+    r"(?:\s+" + _NOW + r")?\s*[؟?]?\s*$", re.I)
 _SEND = re.compile(
     r"^(?:ابعت|ابعتي|ارسل|ارسلي|send)"
-    r"(?:\s+(?:الرساله|الرسالة|دلوقتي|الآن|الان|now|it))?\s*[.!؟?]*$", re.I)
+    r"(?:\s+(?:الرساله|الرسالة|" + _NOW + r"|it))?"
+    r"(?:\s+" + _NOW + r")?\s*[.!؟?]*$", re.I)
 _TARGET_ALT = "|".join(sorted((re.escape(k) for k in TARGET_ALIASES),
                                key=len, reverse=True))
+# «ابعث لميوز صباح الخير» = type + send in ONE command (Ahmed live
+# 2026-12-17).  Only known chat targets; «ابعت ايميل لاحمد» has no
+# known target right after the verb and stays red/manual.
+_SEND_TO = re.compile(
+    r"^(?:ابعث|ابعت|ابعتي|ارسل|ارسلي|send)\s+"
+    r"(?:(?:ل|لـ|لل|في|عند)\s*)?(" + _TARGET_ALT + r")\s+(.+)$", re.I)
 _DICTATE = re.compile(
     r"^(?:اكتبلي|اكتبي|اكتب|قوللي|قولي|قول|type|write)\s+"
     r"(?:(?:ل|لـ|لل|في|عند)\s*(" + _TARGET_ALT + r")\s+)?(.+)$", re.I)
@@ -94,6 +111,14 @@ def parse_screen_command(command: str):
         return None
     if _DESCRIBE.search(c):
         return {"op": "describe"}
+    m = _SEND_TO.search(c)
+    if m:
+        target_word, text = m.group(1), _clean(m.group(2))
+        if text:
+            return {"op": "dictate_send", "text": text,
+                    "target_word": target_word,
+                    "window": TARGET_ALIASES.get(target_word.lower(),
+                                                 target_word)}
     if _SEND.search(c):
         return {"op": "send"}
     m = _DICTATE.search(c)
@@ -132,7 +157,7 @@ def risk_of(spec: dict) -> str:
     op = (spec or {}).get("op", "")
     if op == "describe":
         return "green"
-    if op == "dictate":
+    if op in ("dictate", "dictate_send"):
         # Typing a password/OTP stays red/manual.  Dictated text that
         # merely contains «ابعت» is text, not a send instruction.
         return "red" if _SENSITIVE.search(spec.get("text", "")) else "yellow"
@@ -157,6 +182,9 @@ def describe_ar(spec: dict) -> str:
     if op == "dictate":
         where = spec.get("target_word") or "الخانة المفتوحة"
         return f"هكتب في {where}: {spec.get('text', '')}"
+    if op == "dictate_send":
+        where = spec.get("target_word") or "الخانة المفتوحة"
+        return f"هكتب في {where} وأبعت: {spec.get('text', '')}"
     if op == "send":
         return "هبعت الرسالة اللي كتبتها"
     if op == "click":
@@ -277,6 +305,20 @@ def execute_screen(spec: dict, runner=None) -> dict:
             spoken = "معرفتش أكتب دلوقتي"
         return {"ok": False, "spoken_ar": spoken, "detail": detail,
                 "data": data}
+    if op == "dictate_send":
+        typed = execute_screen({**spec, "op": "dictate"}, runner=runner)
+        if not typed.get("ok"):
+            return typed
+        sent = execute_screen({"op": "send",
+                               "window": spec.get("window", "")},
+                              runner=runner)
+        if sent.get("ok"):
+            where = spec.get("target_word") or "الخانة"
+            return {"ok": True, "spoken_ar": f"بعتها ل{where}",
+                    "detail": sent.get("detail", "")}
+        return {"ok": False,
+                "spoken_ar": "كتبتها بس معرفتش أبعت، قول ابعت تاني",
+                "detail": sent.get("detail", "")}
     if op == "send":
         data = run("send", {"window": spec.get("window", ""),
                             "send_labels": SEND_LABELS})
