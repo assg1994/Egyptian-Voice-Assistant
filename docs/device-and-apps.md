@@ -6,9 +6,14 @@ Ahmed (2026-12-17): «يسجل اسماء التطبيقات اللي فالجه
 «وقف تطبيق كذا».
 
 ## Apps (`voice_assistant/apps.py`)
-- Index: Get-StartApps (UWP+desktop), Start Menu/Desktop shortcuts,
-  registry uninstall entries with a real exe. Cached 24h in
-  `logs/apps-index.json` (1,730 entries on the LOQ at first build).
+- Index: Get-StartApps (UWP+desktop), taskbar pinned + Start Menu +
+  Desktop shortcuts (targets resolved), running processes, portable
+  exes (`D:\muse-tools`, AppData\Programs), registry uninstall
+  entries with a real exe. Cached 24h in `logs/apps-index.json`
+  (1,857 entries on the LOQ after the 2026-12-17 streamtube fix: it
+  existed only as a taskbar pin to `D:\muse-tools\tools\
+  stream-tube-desktop\streamtube.exe` and was missed before).
+  Alias ستريم تيوب/استريم تيوب = streamtube.
 - Arabic aliases (كروم، واتساب، اكسل، في اس كود...) + fuzzy matching.
 - «افتح كروم» -> yellow voice confirm -> launch. Ambiguous («افتح
   ادوبي» with several Adobe apps) -> spoken choices «تقصد أفتح واحد

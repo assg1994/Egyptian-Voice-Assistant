@@ -3,8 +3,11 @@
 Ahmed (2026-12-17): «يسجل اسماء التطبيقات اللي فالجهاز ولو قولتله افتح
 كذا يفتحه او يقولي تقصد كذا اختيارات» + «وقف تطبيق كذا».
 
-Index sources (Windows): Get-StartApps (UWP + desktop), Start Menu and
-Desktop shortcuts (.lnk), registry uninstall entries with a real exe.
+Index sources (Windows): Get-StartApps (UWP + desktop), taskbar pinned
++ Start Menu + Desktop shortcuts (.lnk, target resolved), running
+processes, portable exes (D:\\muse-tools, AppData\\Programs), registry
+uninstall entries with a real exe.  (streamtube was missed 2026-12-17:
+it only existed as a taskbar pin to a portable exe.)
 Cached in logs/apps-index.json (refreshed when older than a day).
 Arabic aliases (كروم=Chrome, واتساب=WhatsApp, اكسل=Excel...) plus fuzzy
 matching; ambiguous matches become spoken choices, never a guess.
@@ -25,6 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / "logs" / "apps-index.json"
 CACHE_MAX_AGE_S = 24 * 3600
+INDEX_VERSION = 2  # bump = old caches rebuild immediately
 
 # Arabic spoken name -> English name fragments to look for in the index.
 ALIASES = {
@@ -72,6 +76,10 @@ ALIASES = {
     "التقويم": ["calendar"], "الساعه": ["clock"],
     "مسجل الصوت": ["sound recorder", "voice recorder"],
     "المتصفح": ["chrome", "edge", "firefox"],
+    "ستريم تيوب": ["streamtube", "stream tube"],
+    "استريم تيوب": ["streamtube", "stream tube"],
+    "ستريمتيوب": ["streamtube"], "استريمتيوب": ["streamtube"],
+    "بينوكيو": ["pinokio"], "ميوز": ["muse"], "موسي": ["muse"],
 }
 
 CRITICAL_PROCESSES = {
@@ -81,6 +89,19 @@ CRITICAL_PROCESSES = {
     "searchhost", "startmenuexperiencehost", "shellexperiencehost",
     "textinputhost", "runtimebroker", "audiodg", "wmiprvse",
 }
+
+# Helper/runtime exes that are not apps a person asks to open by name.
+_JUNK_EXE_STEMS = {
+    "uninstall", "unins000", "unins001", "setup", "installer", "install",
+    "update", "updater", "crashpad_handler", "crashhandler", "helper",
+    "elevate", "ffmpeg", "ffprobe", "ffplay", "python", "pythonw",
+    "node", "conhost", "backgroundtaskhost", "smartscreen", "wermgr",
+    "werfault", "dllhost", "rundll32", "regsvr32", "msiexec", "consent",
+    "fontdrvhost", "dwm", "sihost", "taskhostw", "ctfmon", "audiodg",
+}
+_JUNK_DIRS = {"venv", ".venv", "site-packages", "node_modules",
+              "__pycache__", "temp", "cache", "crashpad", "squirreltemp"}
+_GENERIC_EXE_STEMS = {"app", "main", "launcher", "start", "run", "program"}
 
 
 def _norm(text: str) -> str:
@@ -146,19 +167,96 @@ def _index_windows() -> list:
             exe = Path(appid).name
         add(item.get("Name"), "shell:AppsFolder\\" + appid, "startapps", exe)
 
-    # Start Menu + Desktop shortcuts (real .lnk paths, best for close exe).
-    roots = []
-    for env in ("APPDATA", "PROGRAMDATA", "USERPROFILE", "PUBLIC"):
-        base = os.environ.get(env)
+    # Shortcuts: taskbar pinned + Start Menu + Desktop (.lnk targets
+    # resolved in one PowerShell pass so close knows the exe).
+    shortcut_roots = []
+    appdata = os.environ.get("APPDATA", "")
+    programdata = os.environ.get("PROGRAMDATA", "")
+    userprofile = os.environ.get("USERPROFILE", "")
+    public = os.environ.get("PUBLIC", "")
+    if appdata:
+        shortcut_roots.append(Path(appdata) / "Microsoft/Internet Explorer"
+                              "/Quick Launch/User Pinned/TaskBar")
+        shortcut_roots.append(Path(appdata)
+                              / "Microsoft/Windows/Start Menu/Programs")
+    if programdata:
+        shortcut_roots.append(Path(programdata)
+                              / "Microsoft/Windows/Start Menu/Programs")
+    for base in (userprofile, public):
         if base:
-            roots.append(Path(base) / "Microsoft/Windows/Start Menu/Programs")
-            roots.append(Path(base) / "Desktop")
-    for root in roots:
-        try:
-            for lnk in root.rglob("*.lnk"):
-                add(lnk.stem, str(lnk), "shortcut")
-        except Exception:
+            shortcut_roots.append(Path(base) / "Desktop")
+            shortcut_roots.append(Path(base) / "OneDrive/Desktop")
+    roots_ps = ",".join("'%s'" % str(r).replace("'", "''")
+                        for r in shortcut_roots)
+    data = _ps_json(
+        "$sh=New-Object -ComObject WScript.Shell;"
+        f"Get-ChildItem @({roots_ps}) -Recurse -Filter *.lnk "
+        "-ErrorAction SilentlyContinue | ForEach-Object {"
+        " $t=''; try { $t=$sh.CreateShortcut($_.FullName).TargetPath }"
+        " catch {}; [pscustomobject]@{Name=$_.BaseName;"
+        " Lnk=$_.FullName; Target=$t} } | ConvertTo-Json -Compress",
+        timeout=90)
+    if isinstance(data, dict):
+        data = [data]
+    if data:
+        for item in data:
+            target = item.get("Target") or ""
+            exe = Path(target).name if target.lower().endswith(".exe") else ""
+            src = ("taskbar" if "User Pinned" in (item.get("Lnk") or "")
+                   else "shortcut")
+            add(item.get("Name"), item.get("Lnk"), src, exe)
+    else:  # PowerShell unavailable: plain scan, no target resolution.
+        for root in shortcut_roots:
+            try:
+                for lnk in root.rglob("*.lnk"):
+                    add(lnk.stem, str(lnk), "shortcut")
+            except Exception:
+                continue
+
+    # Running processes: if it is running, it exists and can be opened
+    # (focus/relaunch) and closed by name.
+    data = _ps_json(
+        "Get-Process -ErrorAction SilentlyContinue | Where-Object {$_.Path} |"
+        " Select-Object ProcessName,Path -Unique | ConvertTo-Json -Compress")
+    if isinstance(data, dict):
+        data = [data]
+    for item in data or []:
+        path = item.get("Path") or ""
+        stem = Path(path).stem.lower()
+        if stem in CRITICAL_PROCESSES or stem in _JUNK_EXE_STEMS:
             continue
+        if "\\windows\\system32\\" in path.lower().replace("/", "\\"):
+            continue
+        add(item.get("ProcessName") or Path(path).stem, path,
+            "running", Path(path).name)
+
+    # Portable / per-user programs that never register anywhere:
+    # D:\muse-tools apps + AppData Programs (bounded depth, junk filtered).
+    portable_globs = [r"D:\muse-tools\*.exe", r"D:\muse-tools\*\*.exe",
+                      r"D:\muse-tools\tools\*.exe",
+                      r"D:\muse-tools\tools\*\*.exe",
+                      r"D:\muse-tools\tools\*\*\*.exe"]
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        portable_globs += [str(Path(local) / "Programs/*.exe"),
+                           str(Path(local) / "Programs/*/*.exe"),
+                           str(Path(local) / "Programs/*/*/*.exe"),
+                           str(Path(local) / "Microsoft/WindowsApps/*.exe")]
+    if appdata:
+        portable_globs += [str(Path(appdata) / "*/*.exe")]
+    import glob as _glob
+    for pattern in portable_globs:
+        for hit in _glob.glob(pattern):
+            exe_path = Path(hit)
+            stem = exe_path.stem.lower()
+            if stem in _JUNK_EXE_STEMS or stem in CRITICAL_PROCESSES:
+                continue
+            if any(part.lower() in _JUNK_DIRS for part in exe_path.parts):
+                continue
+            name = exe_path.stem
+            if stem in _GENERIC_EXE_STEMS and exe_path.parent.name:
+                name = exe_path.parent.name
+            add(name, str(exe_path), "portable", exe_path.name)
 
     # Registry uninstall: name + a real exe from DisplayIcon/InstallLocation.
     data = _ps_json(
@@ -184,7 +282,10 @@ def load_index(refresh: bool = False) -> list:
     if not refresh:
         try:
             raw = json.loads(cache.read_text(encoding="utf-8"))
-            if time.time() - raw.get("built_at", 0) < CACHE_MAX_AGE_S:
+            if (os.environ.get("VA_APPS_INDEX")
+                    or (raw.get("version") == INDEX_VERSION
+                        and time.time() - raw.get("built_at", 0)
+                        < CACHE_MAX_AGE_S)):
                 return [AppEntry(**e) for e in raw.get("apps", [])]
         except Exception:
             pass
@@ -199,7 +300,7 @@ def load_index(refresh: bool = False) -> list:
     try:
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps(
-            {"built_at": time.time(), "apps": [asdict(e) for e in entries]},
+            {"version": INDEX_VERSION, "built_at": time.time(), "apps": [asdict(e) for e in entries]},
             ensure_ascii=False), encoding="utf-8")
     except Exception:
         pass
@@ -240,6 +341,13 @@ def match_app(query: str, entries: list | None = None):
     for entry in entries:
         score = _score(q, entry)
         name = _norm(entry.name)
+        extra = [_norm(a) for a in (entry.aliases or [])]
+        if entry.exe:
+            extra.append(_norm(Path(entry.exe).stem))
+        extra.append(name.replace(" ", "").replace("-", ""))
+        for cand in extra:
+            if cand:
+                score = max(score, _score(q, AppEntry(cand, "")))
         for frag in alias_frags:
             if frag == name:
                 score = max(score, 1.0)
@@ -247,8 +355,14 @@ def match_app(query: str, entries: list | None = None):
                 score = max(score, 0.95)
             elif frag in name:
                 score = max(score, 0.85)
+            if entry.exe and frag == _norm(Path(entry.exe).stem):
+                score = max(score, 0.98)
         if score >= 0.55:
-            scored.append((score, entry))
+            # Canonical names win over running-process/portable dupes
+            # («كروم» -> Google Chrome, not the running "chrome").
+            penalty = {"running": 0.06, "portable": 0.02}.get(
+                entry.source, 0.0)
+            scored.append((score - penalty, entry))
     if not scored:
         return None, [], False
     # De-duplicate same display name (StartApps + shortcut): keep best,

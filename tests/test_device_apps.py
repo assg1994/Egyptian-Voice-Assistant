@@ -10,7 +10,7 @@ sys.path.insert(0, ".")
 # Seed a fake app index before importing the planner.
 _cache = tempfile.NamedTemporaryFile(
     "w", suffix=".json", delete=False, encoding="utf-8")
-json.dump({"built_at": 9999999999, "apps": [
+json.dump({"version": 2, "built_at": 9999999999, "apps": [
     {"name": "Google Chrome", "launch": "C:/Chrome/chrome.exe",
      "source": "registry", "exe": "chrome.exe", "aliases": []},
     {"name": "WhatsApp", "launch": "shell:AppsFolder\\WhatsApp",
@@ -25,6 +25,10 @@ json.dump({"built_at": 9999999999, "apps": [
      "source": "registry", "exe": "Premiere.exe", "aliases": []},
     {"name": "Notepad", "launch": "C:/Windows/notepad.exe",
      "source": "startapps", "exe": "notepad.exe", "aliases": []},
+    {"name": "streamtube",
+     "launch": "C:/Users/x/AppData/Roaming/Microsoft/Internet Explorer"
+               "/Quick Launch/User Pinned/TaskBar/streamtube.lnk",
+     "source": "taskbar", "exe": "streamtube.exe", "aliases": []},
 ]}, _cache, ensure_ascii=False)
 _cache.close()
 os.environ["VA_APPS_INDEX"] = _cache.name
@@ -155,6 +159,16 @@ def test_open_app_arabic_aliases():
         a = _only(command)
         assert a.kind == "open_app" and a.value == name, (command, a)
         assert a.risk == "yellow", (command, a)
+
+
+def test_streamtube_taskbar_pin_found():
+    # Regression 2026-12-17: only a taskbar pin to a portable exe.
+    for command in ("افتح ستريم تيوب", "افتح استريم تيوب",
+                    "شغل ستريمتيوب"):
+        a = _only(command)
+        assert a.kind == "open_app" and a.value == "streamtube", (command, a)
+    a = _only("اقفل ستريم تيوب")
+    assert a.kind == "close_app" and a.value == "streamtube", a
 
 
 def test_open_site_still_site():
