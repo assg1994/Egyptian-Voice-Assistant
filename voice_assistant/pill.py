@@ -1,4 +1,4 @@
-"""Small voice-first status pill launcher (direction B visuals).
+"""Small voice-first status pill launcher (direction B-glass visuals: beta3 el AI identity, frosted glass).
 
 The pill is a visual companion to the spoken reply, never a blocker:
 confirmation is by voice («تمام/لأ»); the dialog stays fallback only.

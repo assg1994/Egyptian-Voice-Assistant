@@ -35,14 +35,35 @@ def test_scripts_ascii_and_borderless():
     for name in ("confirm-dialog.ps1", "status-pill.ps1"):
         data = (ROOT / "scripts" / name).read_bytes()
         assert all(b < 128 for b in data), name
-    dialog = (ROOT / "scripts" / "confirm-dialog.ps1").read_text()
+    dialog = (ROOT / "scripts" / "confirm-dialog.ps1").read_text(encoding="utf-8")
     assert "FormBorderStyle = 'None'" in dialog  # no white title bar
     assert "FALLBACK" in dialog
 
+
+
+
+def test_b_glass_direction():
+    import json
+    cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+    assert cfg["visual_direction"] == "B-glass"
+    assert cfg["pill_enabled"] is True
+    assert cfg["overlay_thickness"] == 110
+    for name in ("confirm-dialog.ps1", "status-pill.ps1"):
+        script = (ROOT / "scripts" / name).read_text(encoding="utf-8")
+        assert "VaGlass" in script and "EnableAcrylic" in script
+        assert "Enable-Glass" in script
+    # Glass clouds: capped alpha, never opaque paint.
+    frame = overlay.render_preview_frame(960, 540, "listening", elapsed=2.0)
+    assert int(frame[:, :, 3].max()) <= 175
+    wake = (ROOT / "voice_assistant" / "wake_service.py").read_text(encoding="utf-8")
+    for state in ("listening", "thinking", "confirming", "executing",
+                  "done", "error", "paused"):
+        assert f'_pill("{state}"' in wake or f'"{state}" if' in wake
 
 if __name__ == "__main__":
     test_all_glow_states_exist()
     test_glow_less_frame_like_and_centre_clear()
     test_pill_labels_arabic()
     test_scripts_ascii_and_borderless()
+    test_b_glass_direction()
     print("visuals ok")

@@ -23,7 +23,7 @@
   "wake_word_cooldown_seconds": 2.0,
   "overlay_enabled": true,
   "overlay_thickness": 110,
-  "overlay_intensity": 0.9,
+  "overlay_intensity": 0.78,
   "overlay_speed": 1.0,
   "wake_sensitivity": "balanced",
   "mic_device": "Microphone Array (Realtek(R) Audio)",
@@ -38,6 +38,6 @@
   "piper_model": "D:\\muse-tools\\va-test\\piper\\ar_JO-clartts-medium.onnx",
   "confirm_dialog_default": false,
   "confirm_dialog_fallback": true,
-  "visual_direction": "B-beta3-el-ai",
+  "visual_direction": "B-glass",
   "pill_enabled": true
 }

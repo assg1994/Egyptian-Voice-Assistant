@@ -1,8 +1,44 @@
-# Small voice-first status pill (direction B: beta3 el AI gold/navy).
+# Small voice-first status pill (direction B-glass: beta3 el AI, frosted glass).
 # Pure ASCII: Arabic text arrives via environment variables from Python.
 # Env: VA_PILL_LABEL, VA_PILL_SUB, VA_PILL_STATE, VA_PILL_SECONDS, VA_ICON
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+
+# --- B-glass: frosted glass (DWM acrylic blur-behind, graceful fallback) ---
+if (-not ('VaGlass' -as [type])) {
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class VaGlass {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct AccentPolicy { public int AccentState; public int AccentFlags;
+    public int GradientColor; public int AnimationId; }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct WinCompAttrData { public int Attribute; public IntPtr Data; public int Size; }
+  [DllImport("user32.dll")] static extern int SetWindowCompositionAttribute(
+    IntPtr hwnd, ref WinCompAttrData data);
+  public static bool EnableAcrylic(IntPtr hwnd, int tintArgb) {
+    try {
+      var accent = new AccentPolicy { AccentState = 4, AccentFlags = 2,
+        GradientColor = tintArgb, AnimationId = 0 };
+      int size = Marshal.SizeOf(accent);
+      IntPtr ptr = Marshal.AllocHGlobal(size);
+      try {
+        Marshal.StructureToPtr(accent, ptr, false);
+        var data = new WinCompAttrData { Attribute = 19, Data = ptr, Size = size };
+        return SetWindowCompositionAttribute(hwnd, ref data) != 0;
+      } finally { Marshal.FreeHGlobal(ptr); }
+    } catch { return false; }
+  }
+}
+"@
+}
+function Enable-Glass { param($Form)
+    # Translucent navy tint (ARGB 0xCC0B1220-ish) over acrylic blur.
+    $ok = $false
+    try { $ok = [VaGlass]::EnableAcrylic($Form.Handle, -870313461) } catch {}
+    if (-not $ok) { $Form.Opacity = 0.92 } else { $Form.Opacity = 0.97 }
+}
 
 $label = $env:VA_PILL_LABEL
 $sub = $env:VA_PILL_SUB
@@ -11,7 +47,7 @@ $seconds = 4
 if ($env:VA_PILL_SECONDS) { $seconds = [double]$env:VA_PILL_SECONDS }
 
 # DESIGN.md tokens: Ocean dark surface, Warm amber accent, Teal accent.
-$bg = [System.Drawing.Color]::FromArgb(11, 16, 23)
+$bg = [System.Drawing.Color]::FromArgb(11, 18, 32)
 $ink = [System.Drawing.Color]::FromArgb(239, 224, 213)
 $dim = [System.Drawing.Color]::FromArgb(216, 194, 176)
 $accent = [System.Drawing.Color]::FromArgb(242, 181, 68)
@@ -55,10 +91,24 @@ $path.AddArc($width - $r, 0, $r, $r, 270, 180)
 $path.CloseFigure()
 $form.Region = New-Object System.Drawing.Region($path)
 $form.Add_Paint({
-    $pen = New-Object System.Drawing.Pen($accent, 2)
-    $_.Graphics.SmoothingMode = 'AntiAlias'
-    $_.Graphics.DrawPath($pen, $path)
+    $g = $_.Graphics
+    $g.SmoothingMode = 'AntiAlias'
+    # Glass sheen: soft white gradient wash across the top half.
+    $sheenRect = New-Object System.Drawing.Rectangle(0, 0, $width, [int]($height / 2))
+    $sheen = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
+        $sheenRect,
+        [System.Drawing.Color]::FromArgb(46, 255, 255, 255),
+        [System.Drawing.Color]::FromArgb(0, 255, 255, 255), 90.0)
+    $g.FillPath($sheen, $path)
+    # Thin light glass border, then a fine gold/accent inner line.
+    $border = New-Object System.Drawing.Pen(
+        [System.Drawing.Color]::FromArgb(120, 255, 255, 255), 1)
+    $g.DrawPath($border, $path)
+    $pen = New-Object System.Drawing.Pen(
+        [System.Drawing.Color]::FromArgb(210, $accent.R, $accent.G, $accent.B), 2)
+    $g.DrawPath($pen, $path)
 })
+$form.Add_Shown({ Enable-Glass $form })
 
 $textRight = $width - 96
 $iconPath = $env:VA_ICON

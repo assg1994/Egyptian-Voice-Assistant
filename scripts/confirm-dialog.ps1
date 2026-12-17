@@ -1,10 +1,46 @@
 # Arabic RTL confirmation dialog - FALLBACK/accessibility only.
 # Default flow is voice-first: spoken question + spoken tamam/laa + pill.
-# Direction B visuals: beta3 el AI gold on navy, borderless rounded card,
+# Direction B-glass visuals: beta3 el AI gold on frosted-glass navy card,
 # no white title bar. Pure ASCII: Arabic arrives via env / base64 labels.
 # Exit codes: 0 = yes, 2 = no / closed, 3 = timeout.
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+
+# --- B-glass: frosted glass (DWM acrylic blur-behind, graceful fallback) ---
+if (-not ('VaGlass' -as [type])) {
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class VaGlass {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct AccentPolicy { public int AccentState; public int AccentFlags;
+    public int GradientColor; public int AnimationId; }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct WinCompAttrData { public int Attribute; public IntPtr Data; public int Size; }
+  [DllImport("user32.dll")] static extern int SetWindowCompositionAttribute(
+    IntPtr hwnd, ref WinCompAttrData data);
+  public static bool EnableAcrylic(IntPtr hwnd, int tintArgb) {
+    try {
+      var accent = new AccentPolicy { AccentState = 4, AccentFlags = 2,
+        GradientColor = tintArgb, AnimationId = 0 };
+      int size = Marshal.SizeOf(accent);
+      IntPtr ptr = Marshal.AllocHGlobal(size);
+      try {
+        Marshal.StructureToPtr(accent, ptr, false);
+        var data = new WinCompAttrData { Attribute = 19, Data = ptr, Size = size };
+        return SetWindowCompositionAttribute(hwnd, ref data) != 0;
+      } finally { Marshal.FreeHGlobal(ptr); }
+    } catch { return false; }
+  }
+}
+"@
+}
+function Enable-Glass { param($Form)
+    # Translucent navy tint (ARGB 0xCC0B1220-ish) over acrylic blur.
+    $ok = $false
+    try { $ok = [VaGlass]::EnableAcrylic($Form.Handle, -870313461) } catch {}
+    if (-not $ok) { $Form.Opacity = 0.92 } else { $Form.Opacity = 0.97 }
+}
 
 $title = $env:VA_CONFIRM_TITLE
 $text = $env:VA_CONFIRM_TEXT
@@ -16,7 +52,7 @@ $yesText = From-B64 '2KrZhdin2YU='        # tamam
 $noText = From-B64 '2KXZhNi62KfYoQ=='     # ilghaa
 
 # DESIGN.md tokens: Ocean dark bg/surface, Warm amber, Warm ink.
-$bg = [System.Drawing.Color]::FromArgb(11, 16, 23)
+$bg = [System.Drawing.Color]::FromArgb(11, 18, 32)
 $ink = [System.Drawing.Color]::FromArgb(239, 224, 213)
 $gold = [System.Drawing.Color]::FromArgb(242, 181, 68)
 $line = [System.Drawing.Color]::FromArgb(61, 71, 86)
@@ -56,8 +92,16 @@ if (Test-Path $formIcon) {
 }
 Set-Rounded $form 24
 $form.Add_Paint({
+    $g = $_.Graphics
+    $g.SmoothingMode = 'AntiAlias'
+    # Glass sheen wash + thin light border under the gold line.
+    $sheenRect = New-Object System.Drawing.Rectangle(0, 0, $form.Width, 130)
+    $sheen = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
+        $sheenRect,
+        [System.Drawing.Color]::FromArgb(40, 255, 255, 255),
+        [System.Drawing.Color]::FromArgb(0, 255, 255, 255), 90.0)
+    $g.FillRectangle($sheen, $sheenRect)
     $pen = New-Object System.Drawing.Pen($gold, 2)
-    $_.Graphics.SmoothingMode = 'AntiAlias'
     $bp = New-Object System.Drawing.Drawing2D.GraphicsPath
     $bw = $form.Width - 3; $bh = $form.Height - 3; $bd = 48
     $bp.AddArc(1, 1, $bd, $bd, 180, 90)
@@ -110,7 +154,7 @@ $yes.Text = $yesText
 $yes.Font = Get-Font 14 $true
 $yes.SetBounds(292, 188, 196, 52)
 $yes.BackColor = $gold
-$yes.ForeColor = [System.Drawing.Color]::FromArgb(11, 16, 23)
+$yes.ForeColor = [System.Drawing.Color]::FromArgb(11, 18, 32)
 $yes.FlatStyle = 'Flat'
 $yes.FlatAppearance.BorderSize = 0
 Set-Rounded $yes 26
@@ -121,7 +165,7 @@ $no = New-Object System.Windows.Forms.Button
 $no.Text = $noText
 $no.Font = Get-Font 14 $false
 $no.SetBounds(72, 188, 196, 52)
-$no.BackColor = $bg
+$no.BackColor = [System.Drawing.Color]::FromArgb(28, 38, 56)
 $no.ForeColor = $ink
 $no.FlatStyle = 'Flat'
 $no.FlatAppearance.BorderColor = $gold
@@ -146,5 +190,6 @@ $timer.Add_Tick({
 })
 $timer.Start()
 
+$form.Add_Shown({ Enable-Glass $form })
 [void]$form.ShowDialog()
 exit $script:result

@@ -341,6 +341,7 @@ class WakeService:
     dialog_factory: object = ConfirmDialog
     executor_factory: object = None     # callable -> executor with run/close
     speaker: object = None              # callable(text)->bool, tests inject
+    pill_show: object = None            # callable(state,sub,seconds), tests inject
     dry_run: bool = False
     auto_confirm: bool | None = None    # simulation only
     command_timeout_s: float = 8.0
@@ -374,6 +375,19 @@ class WakeService:
         # defect 2026-12-17).  Shell-opened window stays open.
         from .executor import ShellBrowserExecutor
         return ShellBrowserExecutor()
+
+    def _pill(self, state: str, sub: str = "", seconds: float = 4.0) -> None:
+        """B-glass status pill: visual companion, never blocks/focuses."""
+        if not self.cfg.get("pill_enabled", True):
+            return
+        try:
+            if self.pill_show is not None:
+                self.pill_show(state, sub[:90], seconds)
+            elif not self.dry_run:
+                from .pill import show_pill
+                show_pill(state, sub=sub[:90], seconds=seconds)
+        except Exception:
+            pass
 
     # -- main segment handling ---------------------------------------
     def handle_segment(self, segment: Segment,
@@ -422,6 +436,7 @@ class WakeService:
         self._event("wake", stt_s=stt_s, alias=wake.matched_alias,
                     bare=not bool(command))
         self.glow.show("listening")
+        self._pill("listening", seconds=6)
         if not command:
             # Bare «يا مساعد»: glow is on, listen for the command itself.
             self._awaiting_command_until = time.time() + self.command_timeout_s
@@ -446,6 +461,7 @@ class WakeService:
 
     def _run_command(self, command: str, next_segment) -> None:
         self.glow.set_state("thinking")
+        self._pill("thinking", seconds=6)
         plan = make_plan(command, self.cfg)
         kinds = [f"{a.kind}/{a.risk}" for a in plan.actions]
         self._event("plan", actions=kinds)
@@ -456,6 +472,7 @@ class WakeService:
                     break
                 if action.risk == "red":
                     self._event("red_blocked", action_kind=action.kind)
+                    self._pill("error", "ده لازم يتعمل يدوي", 5)
                     self._notify("ده لازم يتعمل يدوي",
                                  "الإجراء ده (إرسال/حذف/دفع/كلمة سر) "
                                  "مش بيتنفذ تلقائي أبداً.")
@@ -466,6 +483,7 @@ class WakeService:
                     # planner/TTS owner produces kind="answer" with the
                     # spoken text in value; here we just speak/show it.
                     self._event("answer")
+                    self._pill("done", action.value or action.target, 6)
                     self._speak(action.value or action.target)
                     continue
                 if action.kind == "note":
@@ -476,6 +494,8 @@ class WakeService:
                     if not self._confirm(plan, next_segment):
                         self._event("cancelled", action_kind=action.kind)
                         continue
+                self.glow.set_state("executing")
+                self._pill("executing", describe_plan_ar(plan), 6)
                 executor = self._executor()
                 try:
                     result = executor.run(action)
@@ -484,6 +504,8 @@ class WakeService:
                         executor.close()
                 self._event("executed", action_kind=action.kind,
                             ok=bool(result.get("ok")))
+                self._pill("done" if result.get("ok") else "error",
+                           "" if result.get("ok") else "التنفيذ مكملش", 4)
                 if result.get("blocked") and action.kind == "search":
                     # Honest block report + fallback offer, never bypass.
                     self._event("search_blocked")
@@ -597,10 +619,12 @@ class WakeService:
             return self._confirm_dialog(plan, next_segment)
         prompt = describe_plan_ar(plan).replace("\n", "، ") + " تمام؟"
         self.glow.set_state("confirming")
+        self._pill("confirming", describe_plan_ar(plan), 15)
         self._event("voice_confirm_prompt")
         if not self._speak(prompt):
             return self._confirm_dialog(plan, next_segment)
         self.glow.set_state("listening")
+        self._pill("confirming", describe_plan_ar(plan), 15)
         deadline = time.time() + self.confirm_timeout_s
         unclear = 0
         while time.time() < deadline:
@@ -909,6 +933,9 @@ class TrayIcon:
             if msg == self.WM_COMMAND:
                 if wparam == self.ID_PAUSE:
                     self.service.paused = not self.service.paused
+                    self.service._pill(
+                        "paused" if self.service.paused else "listening",
+                        seconds=4)
                     self.service._event("paused" if self.service.paused
                                         else "resumed")
                     set_icon(self._tooltip())

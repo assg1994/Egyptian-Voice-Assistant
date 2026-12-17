@@ -52,13 +52,13 @@ PALETTES = {
 # are the whole point of the effect.
 MOTION = {
     # state: (cloud_speed, light_speed, global_alpha)
-    "listening": (0.006, -0.018, 0.90),
-    "thinking": (0.009, -0.028, 0.95),
+    "listening": (0.006, -0.018, 0.70),
+    "thinking": (0.009, -0.028, 0.76),
     # Confirming drifts slowly; its strong slow pulse does the talking.
-    "confirming": (0.0035, -0.008, 0.95),
-    "executing": (0.008, -0.024, 0.95),
-    "done": (0.005, -0.016, 0.95),
-    "error": (0.0025, -0.006, 0.85),
+    "confirming": (0.0035, -0.008, 0.80),
+    "executing": (0.008, -0.024, 0.76),
+    "done": (0.005, -0.016, 0.78),
+    "error": (0.0025, -0.006, 0.68),
     # Paused is near-static and dim: present, but clearly asleep.
     "paused": (0.0006, -0.0015, 0.35),
     "off": (0.0, 0.0, 0.0),
@@ -432,7 +432,7 @@ class CloudField:
                     sprite = sprite[::step, ::step]
             color = self.palette[cloud["color"]]
             # Brighten toward white where the sweep passes over the cloud.
-            lift = min(glow, 1.0) * 0.28
+            lift = min(glow, 1.0) * 0.42  # glass specular lift
             color = color + (255.0 - color) * lift
             self._stamp(accum, alpha_accum, sprite, x, y, color, strength)
 
@@ -445,7 +445,8 @@ class CloudField:
             self._stamp(accum, alpha_accum, sprite, x, y,
                         np.array([210.0, 225.0, 255.0], dtype=np.float32), 0.30)
 
-        alpha = np.clip(alpha_accum, 0.0, 0.88) * self.edge_mask * global_alpha
+        # B-glass: capped alpha so clouds read as frosted glass, not paint.
+        alpha = np.clip(alpha_accum, 0.0, 0.62) * self.edge_mask * global_alpha
         frame = np.empty((self.height, self.width, 4), dtype=np.uint8)
         if premultiplied:
             # Windows path: accum is already colour*alpha; just apply the
