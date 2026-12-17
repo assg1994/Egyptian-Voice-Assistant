@@ -7,7 +7,12 @@ class BrowserExecutor:
     def __init__(self, headless: bool = True):
         from playwright.sync_api import sync_playwright
         self._pw = sync_playwright().start()
-        self.browser = self._pw.chromium.launch(headless=headless)
+        try:
+            # Prefer the system Chrome: no bundled-Chromium download needed
+            # (on the LOQ Playwright was installed but its Chromium was not).
+            self.browser = self._pw.chromium.launch(headless=headless, channel="chrome")
+        except Exception:
+            self.browser = self._pw.chromium.launch(headless=headless)
         self.page = self.browser.new_page()
     def run(self, action: Action) -> dict:
         t0 = time.time(); ok, detail = True, ""

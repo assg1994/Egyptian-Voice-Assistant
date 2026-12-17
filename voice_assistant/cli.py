@@ -7,7 +7,16 @@ from .executor import BrowserExecutor, DesktopExecutor, run_plan
 
 CFG = json.loads((Path(__file__).parent.parent / "config.json").read_text(encoding="utf-8"))
 
+def _force_utf8():
+    # Windows consoles default to cp1252 and crash printing Arabic.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 def main():
+    _force_utf8()
     ap = argparse.ArgumentParser(description="المساعد الصوتي — Voice Assistant")
     ap.add_argument("--text"); ap.add_argument("--wav"); ap.add_argument("--recipe")
     ap.add_argument("--save-recipe"); ap.add_argument("--yes", action="store_true",
