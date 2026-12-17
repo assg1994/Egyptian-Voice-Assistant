@@ -32,7 +32,8 @@ _DB_FLOOR = -120.0          # JSON-friendly stand-in for -inf (silence)
 def _load_wav16k(path):
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-f", "f32le",
                           "-ac", "1", "-ar", "16000", "-"],
-                         capture_output=True, check=True).stdout
+                         capture_output=True, check=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
     return np.frombuffer(raw, dtype=np.float32).copy()
 
 

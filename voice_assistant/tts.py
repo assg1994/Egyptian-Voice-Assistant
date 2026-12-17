@@ -43,6 +43,8 @@ import os
 import re
 import shutil
 import subprocess
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import sys
 import tempfile
 import threading
@@ -146,7 +148,8 @@ class PiperBackend(Backend):
         proc = subprocess.run(
             [self._bin(), "-m", self._model(), "-f", str(wav_path)],
             input=str(text).encode("utf-8"),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
+            creationflags=NO_WINDOW)
         if proc.returncode != 0 or not os.path.isfile(wav_path) \
                 or os.path.getsize(wav_path) < 100:
             return None
@@ -170,8 +173,8 @@ class SapiBackend(Backend):
                   "$s.GetInstalledVoices() | ForEach-Object { "
                   "$_.VoiceInfo.Name + '|' + $_.VoiceInfo.Culture.Name }")
             out = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps],
-                capture_output=True, text=True, timeout=30).stdout
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+                capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW).stdout
             for line in out.splitlines():
                 if "|" in line and line.rsplit("|", 1)[1].strip().lower(
                         ).startswith("ar"):
@@ -212,8 +215,8 @@ class SapiBackend(Backend):
                      str(wav_path).replace("'", "''"),
                      text_path.replace("'", "''")))
             proc = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps],
-                capture_output=True, timeout=120)
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+                capture_output=True, timeout=120, creationflags=NO_WINDOW)
             if proc.returncode != 0 or not os.path.isfile(wav_path):
                 return None
             return str(wav_path)
@@ -255,11 +258,11 @@ class NamaaBackend(Backend):
         if "{text}" in cmd:
             argv = [a.replace("{text}", str(text))
                     for a in shlex.split(cmd)]
-            proc = subprocess.run(argv, capture_output=True, timeout=300)
+            proc = subprocess.run(argv, capture_output=True, timeout=300, creationflags=NO_WINDOW)
         else:
             proc = subprocess.run(shlex.split(cmd),
                                   input=str(text).encode("utf-8"),
-                                  capture_output=True, timeout=300)
+                                  capture_output=True, timeout=300, creationflags=NO_WINDOW)
         if proc.returncode != 0 or not os.path.isfile(wav_path):
             return None
         return str(wav_path)
@@ -294,13 +297,13 @@ class EdgeTtsBackend(Backend):
         proc = subprocess.run(
             ["edge-tts", "--voice", voice, "--text", str(text),
              "--write-media", mp3_path],
-            capture_output=True, timeout=60)
+            capture_output=True, timeout=60, creationflags=NO_WINDOW)
         if proc.returncode != 0 or not os.path.isfile(mp3_path):
             return None
         if shutil.which("ffmpeg"):
             conv = subprocess.run(
                 ["ffmpeg", "-y", "-v", "error", "-i", mp3_path,
-                 str(wav_path)], capture_output=True, timeout=60)
+                 str(wav_path)], capture_output=True, timeout=60, creationflags=NO_WINDOW)
             if conv.returncode == 0 and os.path.isfile(wav_path):
                 return str(wav_path)
         return None     # mp3 only; do not pretend it is a wav
@@ -437,7 +440,8 @@ class Speaker:
         with self._lock:
             self._proc = subprocess.Popen(
                 player + [wav_path],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=NO_WINDOW)
         try:
             self._proc.wait(timeout=seconds + 5)
         except subprocess.TimeoutExpired:

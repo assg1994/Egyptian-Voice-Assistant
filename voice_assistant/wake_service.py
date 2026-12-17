@@ -724,7 +724,8 @@ def decode_wav_frames(path: str):
     import numpy as np
     raw = subprocess.run(
         ["ffmpeg", "-v", "error", "-i", path, "-f", "f32le", "-ac", "1",
-         "-ar", str(SAMPLE_RATE), "-"], capture_output=True, check=True).stdout
+         "-ar", str(SAMPLE_RATE), "-"], capture_output=True, check=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
     audio = np.frombuffer(raw, dtype=np.float32)
     for i in range(0, len(audio) - FRAME_SAMPLES + 1, FRAME_SAMPLES):
         yield audio[i:i + FRAME_SAMPLES]

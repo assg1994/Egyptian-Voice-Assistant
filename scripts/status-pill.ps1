@@ -1,6 +1,13 @@
 # Small voice-first status pill (direction B-glass: beta3 el AI, frosted glass).
 # Pure ASCII: Arabic text arrives via environment variables from Python.
 # Env: VA_PILL_LABEL, VA_PILL_SUB, VA_PILL_STATE, VA_PILL_SECONDS, VA_ICON
+# Single-instance: close any older pill so states replace, never stack.
+try {
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+        Where-Object { $_.ProcessId -ne $PID -and
+            $_.CommandLine -like '*status-pill.ps1*' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+} catch {}
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -73,11 +80,10 @@ $form.TopMost = $true
 $form.RightToLeft = [System.Windows.Forms.RightToLeft]::Yes
 $form.RightToLeftLayout = $true
 $form.BackColor = $bg
-$width = 560
-$height = 76
-if ($sub) { $height = 104 }
-$form.Width = $width
-$form.Height = $height
+$width = 420
+$height = 64
+$form.AutoScaleMode = 'None'
+$form.ClientSize = New-Object System.Drawing.Size($width, $height)
 $screen = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $form.StartPosition = 'Manual'
 $form.Location = New-Object System.Drawing.Point(
@@ -110,7 +116,7 @@ $form.Add_Paint({
 })
 $form.Add_Shown({ Enable-Glass $form })
 
-$textRight = $width - 96
+$textRight = $width - 68
 $iconPath = $env:VA_ICON
 if (-not $iconPath) {
     $candidate = Join-Path (Split-Path $PSScriptRoot -Parent) 'assets\beta3-robot.png'
@@ -121,7 +127,7 @@ if ($iconPath -and (Test-Path $iconPath)) {
     $pic.Image = [System.Drawing.Image]::FromFile($iconPath)
     $pic.SizeMode = 'Zoom'
     $pic.BackColor = [System.Drawing.Color]::Transparent
-    $pic.SetBounds($width - 84, [int](($height - 60) / 2), 60, 60)
+    $pic.SetBounds($width - 56, [int](($height - 44) / 2), 44, 44)
     $form.Controls.Add($pic)
 } else {
     $textRight = $width - 40
@@ -129,33 +135,33 @@ if ($iconPath -and (Test-Path $iconPath)) {
 
 $labelBox = New-Object System.Windows.Forms.Label
 $labelBox.Text = $label
-$labelBox.Font = Get-Font 15 $true
+$labelBox.Font = Get-Font 14 $true
 $labelBox.ForeColor = $ink
 $labelBox.BackColor = [System.Drawing.Color]::Transparent
 $labelBox.RightToLeft = [System.Windows.Forms.RightToLeft]::Yes
 $labelBox.TextAlign = 'MiddleRight'
-$labelBox.SetBounds(120, 8, ($textRight - 120), 40)
+$labelBox.SetBounds(92, 4, ($textRight - 92), 30)
 $form.Controls.Add($labelBox)
 
 if ($sub) {
     $subBox = New-Object System.Windows.Forms.Label
     $subBox.Text = $sub
-    $subBox.Font = Get-Font 11 $false
+    $subBox.Font = Get-Font 10 $false
     $subBox.ForeColor = $dim
     $subBox.BackColor = [System.Drawing.Color]::Transparent
     $subBox.RightToLeft = [System.Windows.Forms.RightToLeft]::Yes
     $subBox.TextAlign = 'MiddleRight'
-    $subBox.SetBounds(120, 50, ($textRight - 120), 40)
+    $subBox.SetBounds(92, 34, ($textRight - 92), 26)
     $form.Controls.Add($subBox)
 }
 
 # Waveform bars, left side, accent coloured.
 $form.Add_Paint({
     $brush = New-Object System.Drawing.SolidBrush($accent)
-    $heights = @(10, 22, 34, 18, 28, 14, 24, 12, 20)
+    $heights = @(8, 18, 28, 14, 22, 10, 18)
     for ($i = 0; $i -lt $heights.Count; $i++) {
         $bh = $heights[$i]
-        $x = 34 + $i * 10
+        $x = 26 + $i * 9
         $y = [int](($height - $bh) / 2)
         $_.Graphics.FillRectangle($brush, $x, $y, 5, $bh)
     }
