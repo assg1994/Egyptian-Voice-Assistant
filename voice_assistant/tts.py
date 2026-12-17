@@ -426,6 +426,8 @@ class Speaker:
         self.last_text = ""
         self.last_error = ""        # error TYPE only, never the text
         self.skipped_words = 0
+        self._play_lock = threading.Lock()   # one playback path, ever
+        self._last_utterance = ("", 0.0, 0.0)  # text, start, seconds
 
     @property
     def is_speaking(self):
@@ -439,6 +441,13 @@ class Speaker:
         text = truncate_for_speech(text)
         if not text:
             return False
+        # Utterance dedupe: the identical reply re-issued while it is
+        # still playing (or just finished) is the echo bug Ahmed heard
+        # («بيردد مرتين زي الصدا») — play it once only.
+        last_text, last_start, last_seconds = self._last_utterance
+        if text == last_text and \
+                time.time() - last_start < last_seconds + 1.5:
+            return True
         self.stop()
         with self._lock:
             self._stopped = False
@@ -546,6 +555,11 @@ class Speaker:
         return False
 
     def _speak_now(self, text, on_start=None):
+        # Serialize: two threads can never play over each other.
+        with self._play_lock:
+            return self._speak_locked(text, on_start)
+
+    def _speak_locked(self, text, on_start=None):
         fd, wav_path = tempfile.mkstemp(suffix=".wav", prefix="va-tts-")
         os.close(fd)
         try:
@@ -557,6 +571,7 @@ class Speaker:
                 if self._stopped:
                     return False
                 self._speaking_until = time.time() + seconds
+                self._last_utterance = (text, time.time(), seconds)
             if on_start is not None:
                 # Playback is starting now with a known duration: the
                 # pill typewriter syncs word reveal to this exactly.
@@ -575,21 +590,44 @@ class Speaker:
             except OSError:
                 pass
 
+    def _log_play(self, player, seconds):
+        """One line per utterance actually played (hash, never text)."""
+        try:
+            import hashlib
+            log_dir = os.path.join(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__))), "logs")
+            os.makedirs(log_dir, exist_ok=True)
+            digest = hashlib.sha1(
+                self.last_text.encode("utf-8")).hexdigest()[:10]
+            with open(os.path.join(log_dir, "tts-play.jsonl"),
+                      "a", encoding="utf-8") as fh:
+                fh.write('{"ts": %.0f, "pid": %d, "player": "%s", '
+                         '"seconds": %.2f, "utterance": "%s"}\n'
+                         % (time.time(), os.getpid(), player, seconds,
+                            digest))
+        except Exception:
+            pass
+
     def _play(self, wav_path, seconds):
         if sys.platform == "win32":
             try:
                 import winsound
-                played = winsound.PlaySound(
+                # winsound.PlaySound returns None on success (it raises
+                # RuntimeError on failure). Treating None as failure
+                # fell through to ffplay below, so BOTH played the same
+                # wav overlapping — Ahmed's echo («بيردد مرتين زي
+                # الصدا», tts-errors.jsonl: PlaySound_returned_false).
+                winsound.PlaySound(
                     wav_path,
                     winsound.SND_FILENAME | winsound.SND_ASYNC)
-                if played:
-                    deadline = time.time() + seconds
-                    while time.time() < deadline and not self._stopped:
-                        time.sleep(0.05)
-                    return True
-                self._log_error("winsound", "PlaySound_returned_false")
+                self._log_play("winsound", seconds)
+                deadline = time.time() + seconds
+                while time.time() < deadline and not self._stopped:
+                    time.sleep(0.05)
+                return True
             except Exception as exc:
                 self._log_error("winsound", type(exc).__name__)
+                return False   # never a second player on Windows
         player = None
         for cand in (["aplay", "-q"], ["paplay"], ["ffplay", "-nodisp",
                                                     "-autoexit",
@@ -609,6 +647,7 @@ class Speaker:
                 player + [wav_path],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=NO_WINDOW)
+        self._log_play(player[0], seconds)
         try:
             return self._proc.wait(timeout=seconds + 5) == 0
         except subprocess.TimeoutExpired:
@@ -638,13 +677,26 @@ class Speaker:
 _default_speaker = None
 
 
+_speaker_lock = threading.Lock()
+
+
 def _speaker(backend=None, config=None):
+    """ONE Speaker per process, always.
+
+    wake_service passes config=self.cfg on every speak(); creating a
+    fresh Speaker per call meant stop()/is_speaking()/echo-guard (which
+    read the default speaker) never saw the voice actually playing.
+    """
     global _default_speaker
-    if backend is not None or config is not None:
-        return Speaker(backend=backend, config=config)
-    if _default_speaker is None:
-        _default_speaker = Speaker()
-    return _default_speaker
+    with _speaker_lock:
+        if _default_speaker is None:
+            _default_speaker = Speaker(backend=backend, config=config)
+        else:
+            if config is not None:
+                _default_speaker.config = config
+            if backend is not None:
+                _default_speaker.backend = backend
+        return _default_speaker
 
 
 def speak(text, backend=None, block=False, config=None, on_start=None):
