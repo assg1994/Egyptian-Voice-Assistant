@@ -37,9 +37,24 @@ Public API (wake_service already calls tts.speak(text)):
     tts_status(config=None) -> dict   # honest availability report
 
 Spoken replies should stay short (< ~25 words): truncate_for_speech().
+
+Hybrid G voice (2026-12-17): Ahmed approved candidate G (VoxCPM2,
+generic designed voice, Apache-2.0).  Fixed phrases are pre-generated
+offline (scripts/pregen_voice_cache.py) into config voice_cache_dir
+(default: <repo>/voice_cache); speak() checks the cache by
+normalized-text hash FIRST and plays the cached wav instantly.
+Dynamic replies go to a persistent VoxCPM2 worker
+(scripts/voxcpm_worker.py, compile route: KV 8192->1024 before
+optimize(), warm RTF 0.56 on the LOQ) when it is ready; while it
+warms up (compile can take minutes) or if it fails, Piper speaks
+instead -- speech never blocks on warmup.  Order:
+cache > voxcpm (if ready) > piper.  Piper output is never cached.
 """
 import difflib
+import hashlib
+import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -355,6 +370,372 @@ class EdgeTtsBackend(Backend):
         return None     # mp3 only; do not pretend it is a wav
 
 
+# ---------------------------------------------------------------------------
+# VoxCPM2 G voice, live: persistent worker subprocess (JSON-lines)
+# ---------------------------------------------------------------------------
+# Egyptian respelling for generation text, distilled from the hand-tuned
+# pairs in scripts/pregen_voice_cache.py PHRASES (shadda/harakat where
+# plain spelling misleads, «ما» split off negated verbs, hamza on إيه/إنت).
+# Word-level only: unknown words (names, numbers) pass through untouched.
+_RESPELL_WORDS = {
+    "ريس": "ريّس", "تمام": "تمّام", "نص": "نُص",
+    "ايه": "إيه", "انت": "إنت", "انتي": "إنتي",
+    "ماسمعتش": "ما سمعتش", "مسمعتش": "ما سمعتش",
+    "مخترتش": "ما اخترتش", "مينفعش": "ما ينفعش",
+    "معرفتش": "ما عرفتش", "معنديش": "ما عنديش",
+    "مفيش": "مفيش", "مش": "مش",
+    "هبحث": "هبحّث", "ابحث": "أبحّث", "أبحث": "أبحّث",
+    "اقولك": "أقولّك", "أقولك": "أقولّك", "هقولك": "هقولّك",
+    "هقولهولك": "هقولّهولك", "اقولهولك": "أقولّهولك",
+    "شغلت": "شغّلت", "بدلت": "بدّلت", "بعتها": "بعتّها",
+    "بنفذ": "بنفّذ", "بيتنفذ": "بيتنفّذ", "جرب": "جرّب",
+    "وقف": "وقّف", "متصل": "متّصل", "شغال": "شغّال",
+    "شغالة": "شغّالة", "محدث": "محدّث", "ممنوعة": "ممنوعه",
+}
+
+
+def respell_egyptian(text):
+    """Generation-text respelling; punctuation and spacing preserved."""
+    def _sub(match):
+        word = match.group(0)
+        return _RESPELL_WORDS.get(word, word)
+    return re.sub(r"[؀-ۿ]+", _sub, str(text or ""))
+
+
+def _repo_root():
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _resolve_repo_path(raw, default_rel):
+    raw = str(raw or default_rel)
+    raw = os.path.expandvars(os.path.expanduser(raw))
+    return raw if os.path.isabs(raw) else os.path.join(_repo_root(), raw)
+
+
+class _VoxCpmWorker:
+    """Owns one worker process: spawn in background, never block speech.
+
+    State machine: dead -> warming (spawned, no ready line yet) ->
+    ready.  A crash/failure restarts the worker ONCE automatically;
+    a second consecutive failure parks it for a cooldown (Piper covers)
+    instead of respawning a multi-GB compile loop on every reply.
+    """
+
+    def __init__(self, config):
+        cfg = dict(config or {})
+        self.python = _resolve_repo_path(cfg.get("voxcpm_python"), "")
+        self.worker = _resolve_repo_path(
+            cfg.get("voxcpm_worker"), os.path.join("scripts",
+                                                   "voxcpm_worker.py"))
+        self.ref = _resolve_repo_path(cfg.get("voxcpm_ref"), "")
+        self.model = str(cfg.get("voxcpm_model") or "openbmb/VoxCPM2")
+        self.timeout_s = float(cfg.get("voxcpm_timeout_s") or 30)
+        self.cooldown_s = float(cfg.get("voxcpm_restart_cooldown_s") or 300)
+        self._lock = threading.Lock()
+        self._req_lock = threading.Lock()
+        self._proc = None
+        self._responses = None
+        self._ready = False
+        self._restart_budget = 1
+        self._parked_until = 0.0
+        self.started_at = 0.0
+        self.ready_at = 0.0
+        self.warmup_s = None
+        self.last_gen_s = None
+        self.last_error = ""
+
+    # -- state ---------------------------------------------------------
+    def paths_ok(self):
+        return bool(self.python and os.path.isfile(self.python)
+                    and os.path.isfile(self.worker)
+                    and self.ref and os.path.isfile(self.ref))
+
+    def ready(self):
+        with self._lock:
+            return bool(self._ready and self._proc is not None
+                        and self._proc.poll() is None)
+
+    def status(self):
+        with self._lock:
+            proc = self._proc
+            return {
+                "ready": bool(self._ready and proc is not None
+                              and proc.poll() is None),
+                "warming": bool(proc is not None and proc.poll() is None
+                                and not self._ready),
+                "pid": proc.pid if proc is not None else None,
+                "warmup_s": self.warmup_s,
+                "last_gen_s": self.last_gen_s,
+                "last_error": self.last_error,
+                "parked": time.time() < self._parked_until,
+            }
+
+    # -- lifecycle -----------------------------------------------------
+    def ensure_async(self):
+        """Spawn if needed (non-blocking); True if alive or ready."""
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return True
+            if time.time() < self._parked_until:
+                return False
+            if not self.paths_ok():
+                self.last_error = "paths_missing"
+                return False
+            return self._spawn_locked()
+
+    def _spawn_locked(self):
+        env = _utf8_env()
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF",
+                       "expandable_segments:True")
+        env.setdefault("HF_HUB_OFFLINE", "1")
+        stderr = subprocess.DEVNULL
+        try:
+            log_dir = os.path.join(_repo_root(), "logs")
+            os.makedirs(log_dir, exist_ok=True)
+            stderr = open(os.path.join(log_dir, "voxcpm-worker.log"),
+                          "ab")
+        except Exception:
+            pass
+        try:
+            proc = subprocess.Popen(
+                [self.python, self.worker, "--model", self.model,
+                 "--ref", self.ref, "--parent-pid", str(os.getpid())],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=stderr, env=env, cwd=_repo_root(),
+                text=True, encoding="utf-8", errors="replace",
+                bufsize=1, creationflags=NO_WINDOW)
+        except Exception as exc:
+            self.last_error = "spawn_" + type(exc).__name__
+            self._park_locked()
+            return False
+        self._proc = proc
+        self._ready = False
+        self.started_at = time.time()
+        responses = queue.Queue()
+        self._responses = responses
+        threading.Thread(target=self._reader, args=(proc, responses),
+                         daemon=True).start()
+        return True
+
+    def _park_locked(self):
+        self._parked_until = time.time() + self.cooldown_s
+        self._restart_budget = 1     # fresh budget after the cooldown
+
+    def _reader(self, proc, responses):
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue        # stray library print; not protocol
+                if "ready" in msg:
+                    with self._lock:
+                        if self._proc is proc and msg.get("ready"):
+                            self._ready = True
+                            self.ready_at = time.time()
+                            self.warmup_s = msg.get("total_s")
+                            self._restart_budget = 1
+                            self.last_error = ""
+                            self._write_status_file(msg)
+                        elif self._proc is proc:
+                            self.last_error = str(
+                                msg.get("error") or "load_failed")
+                    continue
+                responses.put(msg)
+        except Exception:
+            pass
+        self._handle_death(proc)
+
+    def _write_status_file(self, ready_msg):
+        """logs/voxcpm-status.json: external proof the worker is warm
+        (the service process itself has no other status surface)."""
+        try:
+            log_dir = os.path.join(_repo_root(), "logs")
+            os.makedirs(log_dir, exist_ok=True)
+            with open(os.path.join(log_dir, "voxcpm-status.json"),
+                      "w", encoding="utf-8") as fh:
+                json.dump({"ready": True, "pid": self._proc.pid,
+                           "warmup_total_s": ready_msg.get("total_s"),
+                           "load_s": ready_msg.get("load_s"),
+                           "warmup_gen_s": ready_msg.get("warmup_s"),
+                           "gpu_used_mib": ready_msg.get("gpu_used_mib"),
+                           "ts": time.time()}, fh)
+        except Exception:
+            pass
+
+    def _handle_death(self, proc):
+        """Worker exited: restart once, then park (Piper meanwhile)."""
+        with self._lock:
+            if self._proc is not proc:
+                return              # already replaced/killed on purpose
+            was_ready = self._ready
+            self._proc = None
+            self._ready = False
+            if not self.last_error:
+                self.last_error = "worker_exited_%s" % proc.poll()
+            if self._restart_budget > 0 and self.paths_ok():
+                self._restart_budget -= 1
+                self._spawn_locked()
+            else:
+                self._park_locked()
+            return was_ready
+
+    def shutdown(self):
+        with self._lock:
+            proc, self._proc = self._proc, None
+            self._ready = False
+            self._parked_until = time.time() + self.cooldown_s
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.stdin.write('{"cmd": "shutdown"}\n')
+                proc.stdin.flush()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    # -- synthesis -----------------------------------------------------
+    def synthesize(self, text, wav_path):
+        """Wav path on success, None if warming/failed (caller: Piper)."""
+        if not self.ready():
+            self.ensure_async()     # background warmup; never block
+            return None
+        with self._req_lock:
+            with self._lock:
+                proc, responses = self._proc, self._responses
+            if proc is None or proc.poll() is not None:
+                return None
+            try:
+                proc.stdin.write(json.dumps(
+                    {"text": str(text), "out": str(wav_path)},
+                    ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+            except Exception as exc:
+                self.last_error = "write_" + type(exc).__name__
+                self._kill(proc)
+                return None
+            try:
+                msg = responses.get(timeout=self.timeout_s)
+            except queue.Empty:
+                # A late reply would desync the protocol: kill and let
+                # the death handler restart it once.  Piper this time.
+                self.last_error = "timeout"
+                self._kill(proc)
+                return None
+            if not msg.get("ok"):
+                self.last_error = str(msg.get("error") or "synth_failed")
+                return None
+            if not (os.path.isfile(wav_path)
+                    and os.path.getsize(wav_path) > 1000
+                    and _wav_seconds(wav_path) > 0.1):
+                self.last_error = "bad_wav"
+                return None
+            self.last_gen_s = msg.get("gen_s")
+            self.last_error = ""
+            return str(wav_path)
+
+    def _kill(self, proc):
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        # Reader thread sees EOF and runs _handle_death (restart once).
+
+
+_voxcpm_workers = {}
+_voxcpm_workers_lock = threading.Lock()
+
+
+def _voxcpm_worker(config):
+    cfg = dict(config or {})
+    key = (str(cfg.get("voxcpm_python") or ""),
+           str(cfg.get("voxcpm_worker") or ""),
+           str(cfg.get("voxcpm_ref") or ""),
+           str(cfg.get("voxcpm_model") or ""))
+    with _voxcpm_workers_lock:
+        worker = _voxcpm_workers.get(key)
+        if worker is None:
+            worker = _VoxCpmWorker(cfg)
+            _voxcpm_workers[key] = worker
+        else:
+            worker.timeout_s = float(cfg.get("voxcpm_timeout_s") or 30)
+            worker.cooldown_s = float(
+                cfg.get("voxcpm_restart_cooldown_s") or 300)
+        return worker
+
+
+def start_voxcpm_warmup(config=None):
+    """Kick the worker spawn now (service startup); never blocks."""
+    cfg = dict(config or {})
+    if not cfg.get("voxcpm_enabled"):
+        return False
+    return _voxcpm_worker(cfg).ensure_async()
+
+
+def voxcpm_status(config=None):
+    cfg = dict(config or {})
+    if not cfg.get("voxcpm_enabled"):
+        return {"enabled": False, "ready": False, "warming": False}
+    status = _voxcpm_worker(cfg).status()
+    status["enabled"] = True
+    return status
+
+
+def shutdown_voxcpm_workers():
+    """Tests / clean exit: stop every spawned worker."""
+    with _voxcpm_workers_lock:
+        workers = list(_voxcpm_workers.values())
+        _voxcpm_workers.clear()
+    for worker in workers:
+        worker.shutdown()
+
+
+class VoxCpmBackend(Backend):
+    """Live G voice via the persistent worker.  available() means
+    READY to synthesize now; enabled-but-warming reports honestly in
+    reason() and speak() falls through to Piper meanwhile."""
+    name = "voxcpm"
+
+    def enabled(self):
+        return bool(self.config.get("voxcpm_enabled"))
+
+    def _worker(self):
+        return _voxcpm_worker(self.config)
+
+    def available(self):
+        return self.enabled() and self._worker().ready()
+
+    def reason(self):
+        if not self.enabled():
+            return "disabled (set voxcpm_enabled)"
+        worker = self._worker()
+        if not worker.paths_ok():
+            return ("paths missing: python=%s worker=%s ref=%s"
+                    % (worker.python, worker.worker, worker.ref))
+        status = worker.status()
+        if status["ready"]:
+            return "ready: worker pid %s, warmup %ss" % (
+                status["pid"], status["warmup_s"])
+        if status["warming"]:
+            return "warming up in background (Piper meanwhile)"
+        if status["parked"]:
+            return "parked after failures: %s (Piper meanwhile)" % (
+                status["last_error"] or "?")
+        return "not started yet (spawns on service start / first reply)"
+
+    def synthesize(self, text, wav_path):
+        if not self.enabled():
+            return None
+        result = self._worker().synthesize(text, wav_path)
+        self.last_error = self._worker().last_error
+        return result
+
+
 _BACKEND_CLASSES = [PiperBackend, SapiBackend, NamaaBackend,
                     EdgeTtsBackend, NullBackend]
 
@@ -369,9 +750,16 @@ def choose_backend(config=None):
 
 
 def tts_status(config=None):
-    """Honest report: every backend, available or why not, online flagged."""
+    """Honest report: every backend, available or why not, online flagged.
+    Order cache > voxcpm (if ready) > piper: chosen is voxcpm only
+    when the worker is actually ready, never while it warms up."""
     backends = []
     chosen = None
+    voxcpm = VoxCpmBackend(config)
+    if voxcpm.available():
+        chosen = "voxcpm"
+    backends.append({"name": "voxcpm", "available": voxcpm.available(),
+                     "online": False, "reason": voxcpm.reason()})
     for cls in _BACKEND_CLASSES:
         backend = cls(config)
         ok = backend.available()
@@ -380,7 +768,69 @@ def tts_status(config=None):
         backends.append({"name": backend.name, "available": ok,
                          "online": backend.online,
                          "reason": backend.reason()})
-    return {"chosen": chosen, "backends": backends}
+    return {"chosen": chosen, "backends": backends,
+            "voxcpm": voxcpm_status(config),
+            "voice_cache": voice_cache_status(config)}
+
+
+# ---------------------------------------------------------------------------
+# G-voice phrase cache: pre-generated VoxCPM2 wavs, hash-addressed
+# ---------------------------------------------------------------------------
+_HARAKAT = "ًٌٍَُِّْٰـ"
+
+
+def normalize_cache_text(text):
+    """Fold a phrase for cache lookup: harakat/hamza/ة/ى/punctuation
+    differences must not miss («خلاص، لغيت.» == «خلاص لغيت»)."""
+    t = str(text or "")
+    for ch in _HARAKAT:
+        t = t.replace(ch, "")
+    t = (t.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+          .replace("ة", "ه").replace("ى", "ي").replace("ؤ", "و")
+          .replace("ئ", "ي"))
+    t = re.sub(r"[؟?،,.!؛;:«»\"'()\[\]…\-]", " ", t)
+    return " ".join(t.lower().split())
+
+
+def cache_filename(text):
+    digest = hashlib.sha256(
+        normalize_cache_text(text).encode("utf-8")).hexdigest()[:24]
+    return "g-%s.wav" % digest
+
+
+def voice_cache_dir(config=None):
+    """Config voice_cache_dir (or env VOICE_CACHE_DIR); a relative
+    value resolves against the repo root, default <repo>/voice_cache."""
+    cfg = config or {}
+    raw = cfg.get("voice_cache_dir") or os.environ.get("VOICE_CACHE_DIR")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if not raw:
+        return os.path.join(root, "voice_cache")
+    raw = os.path.expandvars(os.path.expanduser(str(raw)))
+    return raw if os.path.isabs(raw) else os.path.join(root, raw)
+
+
+def cached_wav_path(text, config=None):
+    """Path of the pre-generated G wav for text, or None on a miss.
+    A corrupt/truncated cache file is a miss, never a silent reply."""
+    path = os.path.join(voice_cache_dir(config), cache_filename(text))
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) > 1000 \
+                and _wav_seconds(path) > 0.1:
+            return path
+    except Exception:
+        pass
+    return None
+
+
+def voice_cache_status(config=None):
+    directory = voice_cache_dir(config)
+    try:
+        entries = len([f for f in os.listdir(directory)
+                       if f.startswith("g-") and f.endswith(".wav")])
+    except Exception:
+        entries = 0
+    return {"dir": directory, "entries": entries}
 
 
 # ---------------------------------------------------------------------------
@@ -472,10 +922,17 @@ class Speaker:
         self._speaking_until = 0.0
         self._stopped = False
         self.last_text = ""
+        self.last_source = ""       # "cache" (G) or backend name (Piper…)
         self.last_error = ""        # error TYPE only, never the text
         self.skipped_words = 0
         self._play_lock = threading.Lock()   # one playback path, ever
         self._last_utterance = ("", 0.0, 0.0)  # text, start, seconds
+        # Kick VoxCPM warmup in the background right away (spawn is
+        # non-blocking; Piper speaks until the worker reports ready).
+        try:
+            start_voxcpm_warmup(config)
+        except Exception:
+            pass
 
     @property
     def is_speaking(self):
@@ -556,11 +1013,20 @@ class Speaker:
         return ok
 
     def _synthesize(self, text, wav_path):
-        """Chunk + concatenate; fall back to the next real backend.
+        """Synthesize a cache-miss reply; return the source name or None.
 
-        Null (silent) never counts as success unless explicitly chosen:
-        a silent pill must be reported as failure, not pretended spoken.
+        Order: voxcpm (only if the worker is ready -- warming/failure
+        falls through instantly) > chosen backend > other real
+        backends.  Null (silent) never counts as success unless
+        explicitly chosen: a silent pill must be reported as failure,
+        not pretended spoken.
         """
+        voxcpm = VoxCpmBackend(self.config)
+        if voxcpm.enabled():
+            if voxcpm.synthesize(text, wav_path):
+                return "voxcpm"
+            if voxcpm.last_error and voxcpm.last_error != "paths_missing":
+                self._log_error("voxcpm", voxcpm.last_error)
         candidates = [self.backend]
         for cls in _BACKEND_CLASSES:
             if cls.name in (self.backend.name, "null"):
@@ -592,7 +1058,7 @@ class Speaker:
                 if backend is not self.backend:
                     self._log_error(self.backend.name,
                                     "fell_back_to_" + backend.name)
-                return True
+                return backend.name
             for piece in pieces:
                 try:
                     os.unlink(piece)
@@ -600,7 +1066,7 @@ class Speaker:
                     pass
             self._log_error(backend.name,
                             backend.last_error or "synthesize_failed")
-        return False
+        return None
 
     def _speak_now(self, text, on_start=None):
         # Serialize: two threads can never play over each other.
@@ -608,11 +1074,36 @@ class Speaker:
             return self._speak_locked(text, on_start)
 
     def _speak_locked(self, text, on_start=None):
+        # G-cache first: a pre-generated fixed phrase plays instantly,
+        # no synthesis at all.  Miss -> Piper path below, unchanged.
+        cached = cached_wav_path(text, self.config)
+        if cached is not None:
+            seconds = _wav_seconds(cached)
+            with self._lock:
+                if self._stopped:
+                    return False
+                self.last_source = "cache"
+                self._speaking_until = time.time() + seconds
+                self._last_utterance = (text, time.time(), seconds)
+            if on_start is not None:
+                try:
+                    on_start(seconds)
+                except Exception:
+                    pass
+            try:
+                return bool(self._play(cached, seconds))
+            finally:
+                with self._lock:
+                    if not self._stopped:
+                        self._speaking_until = min(
+                            self._speaking_until, time.time())
         fd, wav_path = tempfile.mkstemp(suffix=".wav", prefix="va-tts-")
         os.close(fd)
         try:
-            if not self._synthesize(text, wav_path):
+            source = self._synthesize(text, wav_path)
+            if not source:
                 return False
+            self.last_source = source
             seconds = _wav_seconds(wav_path) or max(
                 1.0, 0.35 * len(text.split()))
             with self._lock:
@@ -650,9 +1141,10 @@ class Speaker:
             with open(os.path.join(log_dir, "tts-play.jsonl"),
                       "a", encoding="utf-8") as fh:
                 fh.write('{"ts": %.0f, "pid": %d, "player": "%s", '
-                         '"seconds": %.2f, "utterance": "%s"}\n'
-                         % (time.time(), os.getpid(), player, seconds,
-                            digest))
+                         '"source": "%s", "seconds": %.2f, '
+                         '"utterance": "%s"}\n'
+                         % (time.time(), os.getpid(), player,
+                            self.last_source or "?", seconds, digest))
         except Exception:
             pass
 

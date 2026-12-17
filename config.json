@@ -39,5 +39,12 @@
   "confirm_dialog_default": false,
   "confirm_dialog_fallback": true,
   "visual_direction": "B-glass",
-  "pill_enabled": true
+  "pill_enabled": true,
+  "voice_cache_dir": "voice_cache",
+  "voxcpm_enabled": true,
+  "voxcpm_python": "D:\\muse-tools\\trials-2026-12-15\\namaa-egyptian-tts\\.venv\\Scripts\\python.exe",
+  "voxcpm_worker": "scripts/voxcpm_worker.py",
+  "voxcpm_ref": "D:\\muse-tools\\va-test\\voice-candidates\\d-ref.wav",
+  "voxcpm_model": "openbmb/VoxCPM2",
+  "voxcpm_timeout_s": 30
 }

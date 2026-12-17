@@ -1288,6 +1288,16 @@ def main(argv=None) -> int:
         return 0                      # already running: stay silent
     service = WakeService(cfg=cfg, transcriber=transcriber)
     service._event("model_loaded", device=transcriber.device, load_s=load_s)
+    # VoxCPM G-voice worker warms up in the background (compile can
+    # take minutes); Piper speaks until it is ready.  Spawned only
+    # here, after the single-instance check, so a duplicate service
+    # start never spawns a second GPU worker.
+    try:
+        from . import tts as _tts
+        if _tts.start_voxcpm_warmup(cfg):
+            service._event("voxcpm_warmup_started")
+    except Exception:
+        pass
     return run_service(service, args.mic or cfg.get("mic_device")
                        or DEFAULT_MIC)
 

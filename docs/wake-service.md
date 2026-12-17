@@ -50,6 +50,21 @@ Uninstall with `-Uninstall`. Tray icon: Pause/Resume listening, Quit.
 Kill switches: tray Quit, Ctrl+Alt+Q, saying «قف», or creating the `STOP`
 file in the app folder.
 
+## Voice replies (G voice, live + cache)
+
+Spoken replies use Ahmed's approved candidate-G voice (VoxCPM2,
+generic designed reference, Apache-2.0) in this order:
+**cache > live VoxCPM2 > Piper**. Fixed phrases are pre-generated
+into `voice_cache/` (`scripts/pregen_voice_cache.py`, 50 phrases) and
+play instantly. Dynamic replies go to a persistent worker
+(`scripts/voxcpm_worker.py`, JSON-lines, spawned at service start by
+the venv that has voxcpm; compile route: KV cache 8192->1024 before
+`optimize()`, timesteps 10, cfg 2.0, no denoiser). Compile warmup
+takes minutes, so Piper speaks until the worker reports ready
+(`logs/voxcpm-status.json`); a worker crash restarts once, then
+parks with Piper covering. Config: `voxcpm_enabled`,
+`voxcpm_python`, `voxcpm_worker`, `voxcpm_ref`, `voxcpm_timeout_s`.
+
 ## Privacy
 
 Audio is processed locally in a rolling in-memory buffer. No recordings
