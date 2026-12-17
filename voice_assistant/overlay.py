@@ -20,15 +20,30 @@ import sys
 import time
 from pathlib import Path
 
-STATES = ("listening", "thinking", "done", "off")
+STATES = ("listening", "thinking", "confirming", "executing", "done",
+          "error", "paused", "off")
+
+# Friendly aliases a launcher might write into the state file.
+STATE_ALIASES = {"confirm": "confirming", "confirmation": "confirming",
+                 "pause": "paused", "failed": "error", "failure": "error",
+                 "run": "executing", "running": "executing",
+                 "working": "executing"}
 
 # Four cloud colours per state (RGB).  Listening borrows the familiar
 # blue/cyan/violet/pink ambient family; thinking warms up; done settles
 # into green/gold.  All artwork is generated here, nothing is copied.
 PALETTES = {
-    "listening": ((66, 133, 244), (0, 200, 255), (124, 77, 255), (255, 92, 196)),
-    "thinking": ((124, 77, 255), (196, 64, 255), (255, 92, 196), (255, 140, 66)),
-    "done": ((0, 214, 160), (64, 224, 255), (150, 230, 90), (255, 213, 79)),
+    # Direction B (beta3 el AI): Warm amber gold + Teal accent, DESIGN.md tokens.
+    "listening": ((242, 181, 68), (76, 218, 219), (255, 183, 124), (0, 105, 109)),
+    "thinking": ((255, 183, 124), (242, 181, 68), (76, 218, 219), (150, 73, 0)),
+    # Confirming: amber/gold - "waiting for your spoken yes".
+    "confirming": ((242, 181, 68), (253, 235, 200), (232, 113, 10), (255, 183, 124)),
+    "executing": ((76, 218, 219), (242, 181, 68), (0, 105, 109), (255, 183, 124)),
+    "done": ((109, 213, 140), (242, 181, 68), (126, 226, 160), (76, 218, 219)),
+    # Error: calm, muted red - noticeable, never alarming/flashing.
+    "error": ((242, 184, 181), (232, 113, 10), (255, 180, 171), (179, 38, 30)),
+    # Paused: very dim grey-teal, barely there.
+    "paused": ((154, 165, 165), (92, 102, 102), (190, 201, 200), (63, 73, 73)),
     "off": ((0, 0, 0),) * 4,
 }
 
@@ -37,9 +52,15 @@ PALETTES = {
 # are the whole point of the effect.
 MOTION = {
     # state: (cloud_speed, light_speed, global_alpha)
-    "listening": (0.0075, -0.023, 0.96),
-    "thinking": (0.012, -0.037, 1.0),
+    "listening": (0.006, -0.018, 0.90),
+    "thinking": (0.009, -0.028, 0.95),
+    # Confirming drifts slowly; its strong slow pulse does the talking.
+    "confirming": (0.0035, -0.008, 0.95),
+    "executing": (0.008, -0.024, 0.95),
     "done": (0.005, -0.016, 0.95),
+    "error": (0.0025, -0.006, 0.85),
+    # Paused is near-static and dim: present, but clearly asleep.
+    "paused": (0.0006, -0.0015, 0.35),
     "off": (0.0, 0.0, 0.0),
 }
 
@@ -52,7 +73,7 @@ CLICK_THROUGH_MASK = (
     WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE
 )
 
-DEFAULT_DEPTH = 150  # how far the clouds reach in from each edge (px, full res)
+DEFAULT_DEPTH = 110  # how far the clouds reach in from each edge (px, full res)
 
 # Cleanup watchdogs: the glow must never stay stuck on screen.  Real case
 # (Ahmed, 2026-12-17): closing the Live Test terminal before the launcher
@@ -62,6 +83,16 @@ DEFAULT_DEPTH = 150  # how far the clouds reach in from each edge (px, full res)
 MAX_LIFETIME_SECONDS = 60.0
 STALE_STATE_SECONDS = 45.0
 FADE_OUT_SECONDS = 1.6
+# Error glow shows briefly, then fades itself out (like done, but ~6s).
+ERROR_VISIBLE_SECONDS = 6.0
+
+
+def _clamp_intensity(intensity: float) -> float:
+    return max(0.0, min(1.0, float(intensity)))
+
+
+def _clamp_speed(speed: float) -> float:
+    return max(0.0, min(4.0, float(speed)))
 
 
 def parent_alive(pid: int | None) -> bool:
@@ -104,6 +135,7 @@ def parent_alive(pid: int | None) -> bool:
 
 def normalize_state(state: str | None) -> str:
     value = (state or "listening").strip().lower()
+    value = STATE_ALIASES.get(value, value)
     return value if value in STATES else "listening"
 
 
@@ -134,15 +166,29 @@ def band_color(state: str, band: int, bands: int, phase: float = 0.0) -> str:
     return color_hex(tuple(round(channel * fade) for channel in rgb))
 
 
-def pulse_alpha(state: str, elapsed: float) -> float:
+def pulse_alpha(state: str, elapsed: float, intensity: float = 1.0,
+                speed: float = 1.0) -> float:
+    """Breathing alpha per state, scaled by user intensity (0-1) and with
+    the pulse rate scaled by the speed multiplier.  Defaults preserve the
+    original look exactly."""
     state = normalize_state(state)
-    if state == "thinking":
-        return 0.86 + 0.14 * (0.5 + 0.5 * math.sin(elapsed * 5.0))
-    if state == "done":
-        return 0.9
+    t = elapsed * _clamp_speed(speed)
     if state == "off":
         return 0.0
-    return 0.82 + 0.18 * (0.5 + 0.5 * math.sin(elapsed * 2.6))
+    if state == "thinking":
+        base = 0.86 + 0.14 * (0.5 + 0.5 * math.sin(t * 5.0))
+    elif state == "confirming":
+        # Slow, strong pulse: clearly "waiting for your confirmation".
+        base = 0.68 + 0.32 * (0.5 + 0.5 * math.sin(t * 1.4))
+    elif state == "error":
+        base = 0.78 + 0.10 * (0.5 + 0.5 * math.sin(t * 1.2))  # calm
+    elif state == "paused":
+        base = 0.32 + 0.03 * math.sin(t * 0.5)  # dim, near-static
+    elif state == "done":
+        base = 0.9
+    else:  # listening
+        base = 0.82 + 0.18 * (0.5 + 0.5 * math.sin(t * 2.6))
+    return max(0.0, min(1.0, base * _clamp_intensity(intensity)))
 
 
 def edge_rects(x: int, y: int, width: int, height: int, thickness: int = 22):
@@ -205,16 +251,18 @@ def circular_distance(a: float, b: float) -> float:
     return min(diff, 1.0 - diff)
 
 
-def cloud_positions(elapsed: float, state: str, count: int = 16):
+def cloud_positions(elapsed: float, state: str, count: int = 16,
+                    speed: float = 1.0):
     """Perimeter fractions of the clouds at ``elapsed`` (drift clockwise)."""
     cloud_speed, _light_speed, _alpha = MOTION[normalize_state(state)]
+    cloud_speed *= _clamp_speed(speed)
     return [((i / count) + elapsed * cloud_speed) % 1.0 for i in range(count)]
 
 
-def light_positions(elapsed: float, state: str):
+def light_positions(elapsed: float, state: str, speed: float = 1.0):
     """Perimeter fractions of the two illumination sweeps (counter-clockwise)."""
     _cloud_speed, light_speed, _alpha = MOTION[normalize_state(state)]
-    base = (elapsed * light_speed) % 1.0
+    base = (elapsed * light_speed * _clamp_speed(speed)) % 1.0
     return [base, (base + 0.5) % 1.0]
 
 
@@ -251,14 +299,19 @@ class CloudField:
     """Renders one RGBA frame of drifting edge clouds + counter sweep."""
 
     def __init__(self, width: int, height: int, depth: int = DEFAULT_DEPTH,
-                 cloud_count: int = 18):
+                 cloud_count: int = 18, intensity: float = 1.0,
+                 speed: float = 1.0, enabled: bool = True):
         import numpy as np
 
         self.np = np
         self.width = max(64, int(width))
         self.height = max(64, int(height))
+        # depth == thickness: how far the clouds reach in from each edge.
         self.depth = max(24, int(depth))
         self.cloud_count = cloud_count
+        self.intensity = _clamp_intensity(intensity)
+        self.speed = _clamp_speed(speed)
+        self.enabled = bool(enabled)
 
         # Sprite size: long along the edge, shallow into the screen.
         self.sprite_w = max(80, int(self.depth * 4.2))
@@ -290,7 +343,7 @@ class CloudField:
             np.minimum(xx, self.width - 1 - xx),
             np.minimum(yy, self.height - 1 - yy),
         )
-        reach = self.depth * 1.75
+        reach = self.depth * 1.45
         mask = np.clip(1.0 - dist / reach, 0.0, 1.0)
         self.edge_mask = (mask * mask * (3.0 - 2.0 * mask)).astype(np.float32)
 
@@ -324,24 +377,41 @@ class CloudField:
         alpha_accum[fy0:fy1, fx0:fx1] += sub
 
     def render(self, state: str, elapsed: float, dt: float = 1 / 30,
-               fade: float = 1.0, premultiplied: bool = False):
-        """Return an (H, W, 4) uint8 straight-alpha RGBA frame."""
+               fade: float = 1.0, premultiplied: bool = False,
+               intensity: float | None = None, speed: float | None = None,
+               enabled: bool | None = None):
+        """Return an (H, W, 4) uint8 straight-alpha RGBA frame.
+
+        intensity (0-1), speed (multiplier) and enabled default to the
+        field's settings; per-call values override them."""
         np = self.np
         state = normalize_state(state)
+        if enabled is None:
+            enabled = self.enabled
+        if not enabled or state == "off":
+            return np.zeros((self.height, self.width, 4), dtype=np.uint8)
+        intensity = self.intensity if intensity is None else _clamp_intensity(intensity)
+        speed = self.speed if speed is None else _clamp_speed(speed)
+        # Motion/pulse run on speed-scaled time; palette easing stays real-time.
+        t = elapsed * speed
         self._ease_palette(state, dt)
         cloud_speed, light_speed, global_alpha = MOTION[state]
-        global_alpha *= max(0.0, min(1.0, fade)) * pulse_alpha(state, elapsed) \
-            if state != "done" else global_alpha * max(0.0, min(1.0, fade))
+        if state == "done":
+            # Done historically ignores the pulse; intensity still applies.
+            global_alpha *= max(0.0, min(1.0, fade)) * intensity
+        else:
+            global_alpha *= max(0.0, min(1.0, fade)) * pulse_alpha(
+                state, elapsed, intensity=intensity, speed=speed)
 
         accum = self._accum
         alpha_accum = self._alpha_accum
         accum.fill(0.0)
         alpha_accum.fill(0.0)
-        lights = light_positions(elapsed, state)
+        lights = light_positions(elapsed, state, speed=speed)
 
         for cloud in self.clouds:
-            s = (cloud["offset"] + elapsed * cloud_speed) % 1.0
-            bob = math.sin(elapsed * cloud["bob_speed"] * math.tau
+            s = (cloud["offset"] + t * cloud_speed) % 1.0
+            bob = math.sin(t * cloud["bob_speed"] * math.tau
                            + cloud["bob_phase"])
             inset = self.depth * (0.10 + 0.08 * bob)
             x, y, edge = perimeter_point(s, self.width, self.height, inset)
@@ -351,7 +421,7 @@ class CloudField:
                 d = circular_distance(s, light_s)
                 glow += math.exp(-(d / 0.085) ** 2)
             breathe = 0.85 + 0.15 * math.sin(
-                elapsed * 0.9 + cloud["bob_phase"] * 2.0)
+                t * 0.9 + cloud["bob_phase"] * 2.0)
             strength = cloud["strength"] * breathe * (0.85 + 0.95 * min(glow, 1.2))
             sprite = (self.sprites if edge in (0, 2) else self.sprites_v)[
                 cloud["sprite"]]
@@ -375,7 +445,7 @@ class CloudField:
             self._stamp(accum, alpha_accum, sprite, x, y,
                         np.array([210.0, 225.0, 255.0], dtype=np.float32), 0.30)
 
-        alpha = np.clip(alpha_accum, 0.0, 0.94) * self.edge_mask * global_alpha
+        alpha = np.clip(alpha_accum, 0.0, 0.88) * self.edge_mask * global_alpha
         frame = np.empty((self.height, self.width, 4), dtype=np.uint8)
         if premultiplied:
             # Windows path: accum is already colour*alpha; just apply the
@@ -398,9 +468,14 @@ class CloudField:
 
 
 def render_preview_frame(width=1280, height=720, state="listening",
-                         elapsed=2.0, depth=110):
-    """One RGBA frame for previews/tests (no window needed)."""
-    field = CloudField(width, height, depth=depth)
+                         elapsed=2.0, depth=110, thickness=None,
+                         intensity=1.0, speed=1.0, enabled=True):
+    """One RGBA frame for previews/tests (no window needed).
+
+    ``thickness`` is an alias for ``depth`` (cloud reach in px)."""
+    field = CloudField(width, height,
+                       depth=depth if thickness is None else thickness,
+                       intensity=intensity, speed=speed, enabled=enabled)
     # Settle the palette on the requested state before the still frame.
     field.palette = field.np.array(PALETTES[normalize_state(state)],
                                    dtype=field.np.float32)
@@ -422,6 +497,7 @@ class _StateWatcher:
         self.started = self._clock()
         self.last_state_change = self.started
         self.done_since = self.started if self.state == "done" else None
+        self.error_since = self.started if self.state == "error" else None
         self._state_mtime = None
         self._read_state_file(force=True)
 
@@ -441,6 +517,7 @@ class _StateWatcher:
             self.state = new_state
             self.last_state_change = self._clock()
             self.done_since = self.last_state_change if new_state == "done" else None
+            self.error_since = self.last_state_change if new_state == "error" else None
 
     def poll(self):
         """Return (alive, fade).
@@ -456,8 +533,16 @@ class _StateWatcher:
             return False, 0.0
         if self.parent_pid and not self._parent_alive(self.parent_pid):
             return False, 0.0
-        deadline = min(self.started + self.timeout,
-                       self.last_state_change + STALE_STATE_SECONDS)
+        if self.state == "paused":
+            # Paused glow persists while paused: the stale-state watchdog
+            # does not apply.  The hard lifetime cap and parent-death
+            # checks above still do, so it can never stick forever.
+            deadline = self.started + self.timeout
+        else:
+            # Confirming waits here up to the stale limit (no early fade):
+            # it is waiting for the user's yes, like listening/thinking.
+            deadline = min(self.started + self.timeout,
+                           self.last_state_change + STALE_STATE_SECONDS)
         if now >= deadline:
             return False, 0.0
         # Gentle fade-in so the clouds bloom instead of popping.
@@ -473,6 +558,17 @@ class _StateWatcher:
             if done_for >= FADE_OUT_SECONDS:
                 return False, 0.0
             fade *= max(0.0, 1.0 - done_for / FADE_OUT_SECONDS)
+        if self.state == "error":
+            # Error shows calmly for ~6s, fading over the last stretch,
+            # then dies on its own (done-like, just longer).
+            if self.error_since is None:
+                self.error_since = now
+            error_for = now - self.error_since
+            if error_for >= ERROR_VISIBLE_SECONDS:
+                return False, 0.0
+            remaining_error = ERROR_VISIBLE_SECONDS - error_for
+            if remaining_error < FADE_OUT_SECONDS:
+                fade *= max(0.0, remaining_error / FADE_OUT_SECONDS)
         return True, fade
 
     @property
@@ -483,7 +579,8 @@ class _StateWatcher:
 class _WindowsLayeredOverlay:
     """Full-screen per-pixel-alpha layered window (click-through)."""
 
-    def __init__(self, watcher: _StateWatcher, depth: int):
+    def __init__(self, watcher: _StateWatcher, depth: int,
+                 intensity: float = 1.0, speed: float = 1.0):
         import ctypes
         from ctypes import wintypes
 
@@ -497,11 +594,12 @@ class _WindowsLayeredOverlay:
         x, y, width, height = virtual_screen_geometry()
         self.x, self.y, self.width, self.height = x, y, width, height
         # Render at half resolution; GDI stretches the soft clouds up.
-        self.render_w = max(320, int(width * 0.30))
-        self.render_h = max(240, int(height * 0.30))
+        self.render_w = max(320, int(width * 0.35))
+        self.render_h = max(240, int(height * 0.35))
         scale = self.render_w / width
         self.field = CloudField(self.render_w, self.render_h,
-                                depth=max(24, int(depth * scale)))
+                                depth=max(24, int(depth * scale)),
+                                intensity=intensity, speed=speed)
 
         self._set_prototypes()
         self.hwnd = self._create_window()
@@ -719,11 +817,14 @@ class _WindowsLayeredOverlay:
 class _TkStripOverlay:
     """Fallback for non-Windows / no-numpy: soft gradient edge strips."""
 
-    def __init__(self, watcher: _StateWatcher, depth: int):
+    def __init__(self, watcher: _StateWatcher, depth: int,
+                 intensity: float = 1.0, speed: float = 1.0):
         import tkinter as tk
 
         self.tk = tk
         self.watcher = watcher
+        self.intensity = _clamp_intensity(intensity)
+        self.speed = _clamp_speed(speed)
         self.thickness = max(18, min(int(depth), 64))
         self.bands = 14
         self.root = tk.Tk()
@@ -772,9 +873,10 @@ class _TkStripOverlay:
             self.root.destroy()
             return
         elapsed = self.watcher.elapsed
-        alpha = pulse_alpha(self.watcher.state, elapsed) * fade
+        alpha = pulse_alpha(self.watcher.state, elapsed,
+                            intensity=self.intensity, speed=self.speed) * fade
         # Clouds drift one way, shimmer phase runs the other.
-        phase = -elapsed * 2.2
+        phase = -elapsed * self.speed * 2.2
         for edge, window in self.windows.items():
             try:
                 window.attributes("-alpha", max(0.0, min(1.0, alpha)))
@@ -796,12 +898,17 @@ class EdgeGlowOverlay:
                  state_file: str | Path | None = None,
                  timeout: float = MAX_LIFETIME_SECONDS,
                  thickness: int = DEFAULT_DEPTH,
-                 bands: int = 10, parent_pid: int | None = None):
+                 bands: int = 10, parent_pid: int | None = None,
+                 intensity: float = 1.0, speed: float = 1.0,
+                 enabled: bool = True):
         self.watcher = _StateWatcher(state, state_file, timeout,
                                      parent_pid=parent_pid)
         # Legacy launchers passed the old 22px strip thickness; the cloud
         # depth needs more room, so treat tiny values as "use default".
         self.depth = int(thickness) if int(thickness) >= 60 else DEFAULT_DEPTH
+        self.intensity = _clamp_intensity(intensity)
+        self.speed = _clamp_speed(speed)
+        self.enabled = bool(enabled)
         self._backend = None
 
     @property
@@ -809,17 +916,21 @@ class EdgeGlowOverlay:
         return self.watcher.state
 
     def run(self) -> None:
-        if self.watcher.state == "off":
+        if not self.enabled or self.watcher.state == "off":
             return
         if sys.platform == "win32":
             try:
                 import numpy  # noqa: F401
-                self._backend = _WindowsLayeredOverlay(self.watcher, self.depth)
+                self._backend = _WindowsLayeredOverlay(
+                    self.watcher, self.depth,
+                    intensity=self.intensity, speed=self.speed)
                 self._backend.run()
                 return
             except Exception:
                 self._backend = None  # fall through to Tk strips
-        self._backend = _TkStripOverlay(self.watcher, self.depth)
+        self._backend = _TkStripOverlay(
+            self.watcher, self.depth,
+            intensity=self.intensity, speed=self.speed)
         self._backend.run()
 
     def close(self) -> None:
@@ -832,6 +943,13 @@ def self_test() -> dict:
     assert rects["top"] == (0, 0, 1920, 22)
     assert click_through_style(0) & WS_EX_TRANSPARENT
     assert normalize_state("THINKING") == "thinking"
+    for new_state in ("confirming", "executing", "error", "paused"):
+        assert normalize_state(new_state) == new_state
+        assert new_state in PALETTES and new_state in MOTION
+    assert normalize_state("confirm") == "confirming"
+    assert pulse_alpha("paused", 1.0) < pulse_alpha("listening", 1.0)
+    assert pulse_alpha("listening", 1.0, intensity=0.0) == 0.0
+    assert pulse_alpha("off", 1.0) == 0.0
     # Clouds and illumination must move in opposite directions.
     cloud_speed, light_speed, _ = MOTION["listening"]
     assert cloud_speed > 0 and light_speed < 0
@@ -874,6 +992,13 @@ def main(argv=None) -> int:
                         help="exit as soon as this launcher process dies")
     parser.add_argument("--thickness", type=int, default=DEFAULT_DEPTH,
                         help="cloud depth in px (legacy small values ignored)")
+    parser.add_argument("--intensity", type=float, default=1.0,
+                        help="glow intensity multiplier, 0-1")
+    parser.add_argument("--speed", type=float, default=1.0,
+                        help="motion/pulse speed multiplier")
+    parser.add_argument("--enabled", action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help="--no-enabled disables the glow entirely")
     parser.add_argument("--self-test", action="store_true",
                         help="verify geometry/motion/render without a window")
     args = parser.parse_args(argv)
@@ -882,7 +1007,8 @@ def main(argv=None) -> int:
         return 0
     EdgeGlowOverlay(state=args.state, state_file=args.state_file,
                     timeout=args.seconds, thickness=args.thickness,
-                    parent_pid=args.parent_pid).run()
+                    parent_pid=args.parent_pid, intensity=args.intensity,
+                    speed=args.speed, enabled=args.enabled).run()
     return 0
 
 
